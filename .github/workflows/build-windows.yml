@@ -1,40 +1,60 @@
-name: Build and Sign Windows Installer
+name: Build, Sign and Release Windows Installer
 
 on:
   push:
-    branches: [ main, master ]
-  workflow_dispatch:
-    inputs:
-      version:
-        description: 'Версия (например, 1.0.1)'
-        required: true
-        default: '1.0.0'
+    tags:
+      - 'v*'   # Запуск при пуше тега, например v1.0.0
+  workflow_dispatch: # Ручной запуск (версия будет взята из последнего тега или default)
 
 jobs:
   build:
     runs-on: windows-latest
-
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+
+      - name: Determine Version from Git Tag
+        id: version
+        shell: pwsh
+        run: |
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $version = "${{ github.ref_name }}".TrimStart("v")
+          } else {
+            $version = "1.0.0" # Значение по умолчанию для ручного запуска
+          }
+          echo "VERSION=$version" >> $env:GITHUB_OUTPUT
+          echo "Версия для сборки: $version"
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
-      - name: Install Python dependencies
+      - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install -r requirements.txt pyinstaller-versionfile
 
-      - name: Build EXE with PyInstaller
+      - name: Generate Version File for EXE
+        shell: pwsh
         run: |
-          pyinstaller --onefile --console --name Win11Fix diagnostic.py
+          # Генерируем version_info.txt на основе версии из тега
+          pyinstaller-versionfile `
+            --version "${{ steps.version.outputs.VERSION }}" `
+            --company "CHECK_WIN" `
+            --product "Win11 Fix" `
+            --description "Diagnostic and Fix Tool for Windows 11" `
+            --output-format text `
+            --output-file version_info.txt
 
-      # ---------- ПОДПИСЬ ОСНОВНОГО EXE (если есть сертификат) ----------
-      - name: Decode and import code-signing certificate
-        if: env.PFX_BASE64 != ''
+      - name: Build EXE with PyInstaller (Admin Manifest + Version Info)
+        run: |
+          pyinstaller --onefile --console --uac-admin `
+            --name Win11Fix `
+            --version-file version_info.txt `
+            diagnostic.py
+
+      # ---------- ПОДПИСЬ EXE (самоподписанный сертификат) ----------
+      - name: Decode and Import Self-Signed Certificate
         env:
           PFX_BASE64: ${{ secrets.PFX_BASE64 }}
           PFX_PASSWORD: ${{ secrets.PFX_PASSWORD }}
@@ -47,55 +67,38 @@ jobs:
             [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::PersistKeySet
           )
           $store = New-Object System.Security.Cryptography.X509Certificates.X509Store("My", "CurrentUser")
-          $store.Open("ReadWrite")
-          $store.Add($cert)
-          $store.Close()
-          Write-Output "Сертификат импортирован."
+          $store.Open("ReadWrite"); $store.Add($cert); $store.Close()
 
-      - name: Sign Win11Fix.exe with signtool
-        if: env.PFX_BASE64 != ''
+      - name: Sign Win11Fix.exe
         env:
-          PFX_BASE64: ${{ secrets.PFX_BASE64 }}
           PFX_PASSWORD: ${{ secrets.PFX_PASSWORD }}
         shell: pwsh
         run: |
-          $pfxPath = "$env:RUNNER_TEMP\cert.pfx"
-          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:PFX_BASE64))
           & "C:\Program Files (x86)\Windows Kits\10\bin\10.0.22621.0\x64\signtool.exe" sign `
-            /f $pfxPath /p $env:PFX_PASSWORD /fd SHA256 `
-            /tr "http://timestamp.acs.microsoft.com" /td SHA256 `
+            /f "$env:RUNNER_TEMP\cert.pfx" /p $env:PFX_PASSWORD /fd SHA256 `
+            /tr "http://timestamp.digicert.com" /td SHA256 `
             "dist\Win11Fix.exe"
-          Write-Output "Win11Fix.exe подписан."
 
-      # ---------- СБОРКА УСТАНОВЩИКА ----------
-      - name: Compile Inno Setup installer
+      # ---------- СБОРКА И ПОДПИСЬ УСТАНОВЩИКА ----------
+      - name: Compile Inno Setup Installer
         shell: pwsh
         run: |
-          # Inno Setup уже установлен на windows-latest, iscc в PATH[reference:8]
-          $version = "${{ github.event.inputs.version }}"
-          if (-not $version) { $version = "1.0.0" }
-          iscc /DMyAppVersion=$version installer.iss
-          Write-Output "Установщик скомпилирован."
+          # Inno Setup предустановлен на windows-latest
+          iscc /DMyAppVersion=${{ steps.version.outputs.VERSION }} installer.iss
 
-      # ---------- ПОДПИСЬ УСТАНОВЩИКА ----------
-      - name: Sign installer with signtool
-        if: env.PFX_BASE64 != ''
+      - name: Sign Installer
         env:
-          PFX_BASE64: ${{ secrets.PFX_BASE64 }}
           PFX_PASSWORD: ${{ secrets.PFX_PASSWORD }}
         shell: pwsh
         run: |
-          $pfxPath = "$env:RUNNER_TEMP\cert.pfx"
-          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:PFX_BASE64))
           & "C:\Program Files (x86)\Windows Kits\10\bin\10.0.22621.0\x64\signtool.exe" sign `
-            /f $pfxPath /p $env:PFX_PASSWORD /fd SHA256 `
-            /tr "http://timestamp.acs.microsoft.com" /td SHA256 `
+            /f "$env:RUNNER_TEMP\cert.pfx" /p $env:PFX_PASSWORD /fd SHA256 `
+            /tr "http://timestamp.digicert.com" /td SHA256 `
             "dist\Win11Fix-Setup-*.exe"
-          Write-Output "Установщик подписан."
 
-      - name: Upload signed installer
+      - name: Upload Signed Installer
         uses: actions/upload-artifact@v4
         with:
-          name: Win11Fix-Signed-Setup
+          name: Win11Fix-Signed-Setup-v${{ steps.version.outputs.VERSION }}
           path: dist/Win11Fix-Setup-*.exe
           if-no-files-found: error
