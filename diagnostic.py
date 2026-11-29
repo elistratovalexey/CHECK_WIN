@@ -1,21 +1,29 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 # CHECK_WIN — Диагностика и исправление Windows 11 + поиск причин периодических подвисаний
-# v1.1.0
+# v1.2.0
 #
-# Что нового относительно 1.0.0:
-#   * Исправлены баги: путь "C:WindowsTemp", кодировка/локализация DISM (теперь Repair-WindowsImage
-#     и JSON — не зависит от языка ОС), ложная ошибка "wuauserv не запущена", disk_usage("C:") и др.
-#   * Новые проверки причин подвисаний: ОЗУ/коммит/файл подкачки, загрузка ЦП и топ-процессы,
-#     SMART/здоровье дисков, латентность диска (сырые счётчики, не зависит от локали),
-#     анализ журналов событий (Kernel-Power 41, storahci 129, TDR 4101, WHEA, Application Hang...),
-#     проблемные устройства/старые драйверы, быстрый запуск/аптайм/ожидание перезагрузки/питание.
-#   * Монитор подвисаний: фоновый поток ловит "замирания" планировщика и пишет CSV со снимком системы.
-#   * Лог-файл с ротацией, CLI-режим (--cli, --monitor), защита от повторного запуска проверок,
-#     кнопка "Отмена", все обновления GUI — через очередь (thread-safe).
-#   * SFC после DISM, безопасная очистка temp (не ходит по junction/symlink), отчёт SFC по CBS.log.
+# Новое в 1.2.0 (по замечаниям):
+#   * ПРОЦЕНТ ВЫПОЛНЕНИЯ у каждого пункта: прогресс-бар в таблице + текст %.
+#     DISM/SFC дают настоящий прогресс (потоковое чтение вывода dism.exe / sfc.exe).
+#   * Галочки активны у ВСЕХ пунктов: они выбирают, что проверять и что исправлять.
+#     Кнопки «Выбрать все / Снять все», проверка только выбранного.
+#   * Новые проверки/исправления против фризов:
+#       - TRIM для SSD (fsutil DisableDeleteNotify) + включение;
+#       - «грязный» том / chkdsk + планирование проверки при загрузке (chkntfs /c);
+#       - SysMain/Superfetch (фризы на HDD) + остановка/отключение;
+#       - HAGS (аппаратное планирование GPU, микрофризы) + отключение;
+#       - автозагрузка (список, предупреждение о перегрузе);
+#       - USB selective suspend и PCIe ASPM (DPC-задержки) + отключение на AC;
+#       - троттлинг ЦП (Kernel-Processor-Power 37) в анализе событий.
+#   * Монитор подвисаний: в CSV добавлены загрузка диска в момент фриза и активное окно.
+#   * Отмена теперь убивает долгий DISM/SFC, а не только останавливает очередь.
+#
+# База 1.1.0: JSON вместо локализованного текста, Repair-WindowsImage, сырые счётчики диска,
+# безопасная очистка temp, файловый лог, CLI (--cli / --monitor), thread-safe GUI.
 
 import argparse
+import codecs
 import csv
 import ctypes
 import json
@@ -37,7 +45,7 @@ try:
 except ImportError:
     psutil = None
 
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 IS_WIN = os.name == "nt"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -73,7 +81,6 @@ def is_admin():
         return False
 
 def relaunch_as_admin():
-    """Перезапуск с UAC-повышением. Возвращает True, если запрос отправлен."""
     if not IS_WIN:
         return False
     if getattr(sys, "frozen", False):
@@ -91,8 +98,7 @@ _PS_PREFIX = ("[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
               "$ProgressPreference='SilentlyContinue'; ")
 
 def run_ps(command: str, timeout: int = 600) -> str:
-    """PowerShell-команда. Вывод принудительно в UTF-8 (cmdlet'ы), stderr — только при ошибке.
-    Решение о статусе принимается по JSON/кодам, а не по локализованному тексту."""
+    """PowerShell: вывод в UTF-8, вердикты по JSON/enum, а не по локализованному тексту."""
     try:
         r = subprocess.run(
             ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
@@ -112,7 +118,6 @@ def run_ps(command: str, timeout: int = 600) -> str:
         return f"[!] Ошибка выполнения: {e}"
 
 def ps_json(command: str, timeout: int = 120):
-    """Выполняет PS-команду, возвращающую ConvertTo-Json, и парсит результат (dict/list/None)."""
     out = run_ps(command, timeout)
     starts = [i for i in (out.find("["), out.find("{")) if i >= 0]
     if not starts:
@@ -128,17 +133,18 @@ def as_list(x):
         return []
     return x if isinstance(x, list) else [x]
 
-def run_native(args, timeout: int = 600):
-    """Нативная утилита (powercfg, netsh, ipconfig...). Декодирование в OEM-кодировке консоли."""
-    enc = "utf-8"
+def _oem_encoding():
     if IS_WIN:
         try:
-            enc = "cp%d" % ctypes.windll.kernel32.GetOEMCP()
+            return "cp%d" % ctypes.windll.kernel32.GetOEMCP()
         except Exception:
-            enc = "cp866"
+            return "cp866"
+    return "utf-8"
+
+def run_native(args, timeout: int = 600):
     try:
         r = subprocess.run(args, capture_output=True, timeout=timeout,
-                           encoding=enc, errors="replace",
+                           encoding=_oem_encoding(), errors="replace",
                            creationflags=CREATE_NO_WINDOW if IS_WIN else 0)
         return (r.stdout or "") + (r.stderr or ""), r.returncode
     except subprocess.TimeoutExpired:
@@ -146,8 +152,97 @@ def run_native(args, timeout: int = 600):
     except Exception as e:
         return f"[!] Ошибка: {e}", -1
 
+def _report(progress, pct, note=""):
+    """Безопасный вызов колбэка прогресса: progress(0..100, примечание)."""
+    if progress is None:
+        return
+    try:
+        progress(max(0.0, min(100.0, float(pct))), note)
+    except Exception:
+        pass
+
+_PCT_RE = re.compile(r"(\d{1,3}(?:[.,]\d+)?)\s*%")
+
+def run_stream(args, progress=None, timeout: int = 600,
+               pct_from: float = 0.0, pct_to: float = 100.0, cancel=None):
+    """Потоковый запуск dism/sfc и т.п.: читает вывод, парсит 'NN%', дергает progress.
+    Автоопределение UTF-16LE (sfc) против OEM (dism). Убивает процесс по таймауту/отмене.
+    Возвращает (returncode, полный_текст)."""
+    try:
+        p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             creationflags=CREATE_NO_WINDOW if IS_WIN else 0)
+    except Exception as e:
+        return -1, f"[!] Ошибка запуска: {e}"
+    killed = {"timeout": False, "cancel": False}
+
+    def _kill(kind):
+        killed[kind] = True
+        try:
+            p.kill()
+        except Exception:
+            pass
+
+    def _watch():
+        end = time.monotonic() + timeout
+        while p.poll() is None:
+            if cancel is not None and cancel.is_set():
+                _kill("cancel")
+                return
+            if time.monotonic() > end:
+                _kill("timeout")
+                return
+            time.sleep(0.1)
+
+    watcher = threading.Thread(target=_watch, daemon=True)
+    watcher.start()
+    dec = None
+    buf = b""
+    parts = []
+    last = -1.0
+    fd = p.stdout.fileno()
+    try:
+        while True:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            if dec is None:
+                buf += chunk
+                if len(buf) < 4 and b"\x00" not in buf:
+                    continue
+                if b"\x00" in buf[:64]:
+                    dec = codecs.getincrementaldecoder("utf-16-le")(errors="replace")
+                else:
+                    dec = codecs.getincrementaldecoder(_oem_encoding())(errors="replace")
+                chunk, buf = buf, b""
+            text = dec.decode(chunk)
+            parts.append(text)
+            for m in _PCT_RE.finditer(text):
+                try:
+                    v = float(m.group(1).replace(",", "."))
+                except ValueError:
+                    continue
+                if 0 <= v <= 100 and v > last:
+                    last = v
+                    _report(progress, pct_from + (v / 100.0) * (pct_to - pct_from))
+    except OSError:
+        pass
+    finally:
+        if dec is None and buf:
+            parts.append(buf.decode(_oem_encoding(), errors="replace"))
+        try:
+            p.stdout.close()
+        except Exception:
+            pass
+    rc = p.wait()
+    watcher.join(timeout=1)
+    text = "".join(parts)
+    if killed["timeout"]:
+        text += "\n[!] Таймаут — процесс остановлен."
+    if killed["cancel"]:
+        text += "\n[!] Отменено пользователем."
+    return rc, text
+
 def is_reparse(path) -> bool:
-    """Junction/symlink — не заходим внутрь при обходе/очистке (защита от удаления чужих файлов)."""
     try:
         if os.path.islink(path):
             return True
@@ -170,36 +265,41 @@ def temp_dir_candidates():
     return out
 
 def _walk_safe(top):
-    """os.walk, не заходящий в junction/symlink каталоги."""
     for root, dirs, files in os.walk(top, topdown=True, onerror=lambda e: None):
         dirs[:] = [d for d in dirs if not is_reparse(os.path.join(root, d))]
         yield root, dirs, files
 
-# ---------- ПРОВЕРКИ ----------
-# Каждая функция возвращает (статус: "ok"/"warn"/"error"/"unknown", текст)
+def _sysdrive():
+    return os.environ.get("SystemDrive", "C:") if IS_WIN else "/"
 
-def check_disk_space():
+# ---------- ПРОВЕРКИ ----------
+# Сигнатура у всех: (progress=None, cancel=None) -> (status, text)
+
+def check_disk_space(progress=None, cancel=None):
     if psutil is None:
         return "unknown", "psutil не установлен"
-    drive = os.environ.get("SystemDrive", "C:") + "\\" if IS_WIN else "/"
+    _report(progress, 20)
+    drive = _sysdrive() + "\\" if IS_WIN else "/"
     try:
         u = psutil.disk_usage(drive)
     except OSError as e:
         return "unknown", f"Нет данных по диску {drive}: {e}"
     free_gb, total_gb = u.free / 2**30, u.total / 2**30
     text = f"{free_gb:.1f} ГБ свободно из {total_gb:.1f} ГБ"
+    _report(progress, 100)
     if free_gb < 10:
         return "error", text + " (мало места: подвисания из-за подкачки/обновлений)"
     if free_gb < 20:
         return "warn", text
     return "ok", text
 
-def check_memory():
-    """ОЗУ + коммит + файл подкачки. Нехватка памяти — классическая причина фризов."""
+def check_memory(progress=None, cancel=None):
     if psutil is None:
         return "unknown", "psutil не установлен"
+    _report(progress, 10, "ОЗУ")
     vm = psutil.virtual_memory()
     ram_pct, avail_gb = vm.percent, vm.available / 2**30
+    _report(progress, 40, "коммит и подкачка")
     info = ps_json(
         "$os=Get-CimInstance Win32_OperatingSystem; $cs=Get-CimInstance Win32_ComputerSystem; "
         "$pf=@(Get-CimInstance Win32_PageFileUsage -EA SilentlyContinue | "
@@ -229,20 +329,22 @@ def check_memory():
     elif ram_pct >= 85 or (commit_pct is not None and commit_pct >= 85):
         status = "warn"
     c = f", коммит {commit_pct:.0f}%" if commit_pct is not None else ""
-    text = f"ОЗУ {ram_pct:.0f}% (свободно {avail_gb:.1f} ГБ){c}, подкачка: {pf_desc}"
-    return status, text
+    _report(progress, 100)
+    return status, f"ОЗУ {ram_pct:.0f}% (свободно {avail_gb:.1f} ГБ){c}, подкачка: {pf_desc}"
 
-def check_cpu_load():
-    """Загрузка ЦП + топ процессов (ЦП/ОЗУ/дескрипторы). Утечки handles тоже вешают систему."""
+def check_cpu_load(progress=None, cancel=None):
     if psutil is None:
         return "unknown", "psutil не установлен"
+    _report(progress, 5, "замер ЦП (2 с)")
     cpu = psutil.cpu_percent(interval=2)
+    _report(progress, 40, "процессы")
     procs = list(psutil.process_iter(["pid", "name"]))
     for p in procs:
         try:
             p.cpu_percent(None)
         except Exception:
             pass
+    _report(progress, 55, "замер процессов (1 с)")
     time.sleep(1.0)
     ncpu = psutil.cpu_count() or 1
     rows = []
@@ -254,6 +356,7 @@ def check_cpu_load():
             rows.append((c, rss, h, p.info["name"] or "?", p.pid))
         except Exception:
             continue
+    _report(progress, 90)
     top_cpu = sorted(rows, key=lambda r: r[0], reverse=True)[:5]
     top_ram = sorted(rows, key=lambda r: r[1], reverse=True)[:3]
     top_h = sorted(rows, key=lambda r: r[2], reverse=True)[:3]
@@ -266,10 +369,11 @@ def check_cpu_load():
                 return "warn", f"ЦП {cpu:.0f}%; утечка дескрипторов? {name} ({pid}): {h} handles"
     status = "warn" if cpu >= 90 else "ok"
     lead = ", ".join(f"{r[3]} {r[0]:.0f}%" for r in top_cpu[:3] if r[0] >= 1) or "нет активных"
+    _report(progress, 100)
     return status, f"ЦП {cpu:.0f}% (топ: {lead})"
 
-def check_disk_health():
-    """SMART/Health дисков. Умирающий HDD/SSD — причина №1 периодических подвисаний."""
+def check_disk_health(progress=None, cancel=None):
+    _report(progress, 10, "SMART/Health")
     data = ps_json(
         "$out=@(); foreach ($d in @(Get-PhysicalDisk -EA SilentlyContinue)) { "
         "$r = $d | Get-StorageReliabilityCounter -EA SilentlyContinue; "
@@ -279,8 +383,10 @@ def check_disk_health():
         "$fp=@(Get-CimInstance -Namespace root\\wmi -ClassName MSStorageDriver_FailurePredictStatus "
         "-EA SilentlyContinue | Where-Object PredictFailure | Select-Object -ExpandProperty InstanceName); "
         "[pscustomobject]@{Disks=$out; PredictFail=$fp} | ConvertTo-Json -Compress -Depth 4", timeout=180)
-    disks = as_list((data or {}).get("Disks"))
-    predict = as_list((data or {}).get("PredictFail"))
+    _report(progress, 70)
+    data = data if isinstance(data, dict) else {}
+    disks = as_list(data.get("Disks"))
+    predict = as_list(data.get("PredictFail"))
     if not disks:
         fb = ps_json("Get-CimInstance Win32_DiskDrive | Select-Object Model,Status | ConvertTo-Json -Compress")
         disks = [dict(Name=d.get("Model"), Health=("Healthy" if d.get("Status") == "OK" else "Warning"))
@@ -308,12 +414,11 @@ def check_disk_health():
         errs = (d.get("ReadErr") or 0) + (d.get("WriteErr") or 0)
         if isinstance(errs, (int, float)) and errs > 0:
             logger.info("disk %s: ошибки чтения/записи=%s", name, errs)
-    text = "; ".join(notes) if notes else f"{len(disks)} диск(а): Healthy"
-    return status, text
+    _report(progress, 100)
+    return status, ("; ".join(notes) if notes else f"{len(disks)} диск(а): Healthy")
 
 def compute_disk_latency(a: dict, b: dict):
-    """Латентность из сырых счётчиков PERF_AVERAGE_TIMER: (dN/F)/dD, F=1e7 (100нс).
-    Не зависит от локали ОС. Возвращает (latency_s, iops, queue) или None, если IO не было."""
+    """(dN/F)/dD по сырым счётчикам PERF_AVERAGE_TIMER, F=1e7. Локаль-независимо."""
     try:
         dn = float(b["AvgDisksecPerTransfer"]) - float(a["AvgDisksecPerTransfer"])
         db = float(b["AvgDisksecPerTransfer_Base"]) - float(a["AvgDisksecPerTransfer_Base"])
@@ -326,16 +431,22 @@ def compute_disk_latency(a: dict, b: dict):
     except (KeyError, TypeError, ValueError, ZeroDivisionError):
         return None
 
-def check_disk_latency():
-    """Среднее время одной дисковой операции за 3 с. >50 мс — заметно, >200 мс — фризы."""
-    snap = ("Get-CimInstance Win32_PerfRawData_PerfDisk_PhysicalDisk -Filter \"Name='_Total'\" | "
-            "Select-Object AvgDisksecPerTransfer,AvgDisksecPerTransfer_Base,DiskTransfersPersec,"
-            "CurrentDiskQueueLength,Timestamp_Sys100NS")
-    data = ps_json(f"$a={snap}; Start-Sleep -Seconds 3; $b={snap}; "
-                   "[pscustomobject]@{A=$a;B=$b} | ConvertTo-Json -Compress -Depth 3", timeout=60)
-    if not isinstance(data, dict) or not data.get("A") or not data.get("B"):
+_LAT_SNAP = ("Get-CimInstance Win32_PerfRawData_PerfDisk_PhysicalDisk -Filter \"Name='_Total'\" | "
+             "Select-Object AvgDisksecPerTransfer,AvgDisksecPerTransfer_Base,DiskTransfersPersec,"
+             "CurrentDiskQueueLength,Timestamp_Sys100NS | ConvertTo-Json -Compress")
+
+def check_disk_latency(progress=None, cancel=None):
+    _report(progress, 10, "снимок 1")
+    a = ps_json(_LAT_SNAP, timeout=60)
+    for i, pct in enumerate((30, 50, 70)):
+        _report(progress, pct, f"замер {i + 1}/3 с")
+        time.sleep(1.0)
+    _report(progress, 80, "снимок 2")
+    b = ps_json(_LAT_SNAP, timeout=60)
+    if not isinstance(a, dict) or not isinstance(b, dict):
         return "unknown", "Не удалось прочитать счётчики диска"
-    res = compute_disk_latency(data["A"], data["B"])
+    res = compute_disk_latency(a, b)
+    _report(progress, 100)
     if res is None:
         return "ok", "Диск простаивал во время замера"
     lat, iops, queue = res
@@ -348,6 +459,51 @@ def check_disk_latency():
         return "warn", text + " (высокая задержка; для SSD норма < 10 мс)"
     return "ok", text
 
+def check_trim(progress=None, cancel=None):
+    """TRIM (DisableDeleteNotify): отключённый TRIM → деградация SSD и фризы со временем."""
+    _report(progress, 30)
+    out, rc = run_native(["fsutil", "behavior", "query", "DisableDeleteNotify"], timeout=30)
+    _report(progress, 90)
+    m = re.search(r"NTFS\s+DisableDeleteNotify\s*=\s*(\d)", out, re.IGNORECASE)
+    if not m:
+        m = re.search(r"DisableDeleteNotify\s*=\s*(\d)", out, re.IGNORECASE)
+    if not m:
+        return "unknown", "Нет данных о TRIM (нужны права администратора?)"
+    _report(progress, 100)
+    if m.group(1) == "0":
+        return "ok", "TRIM включён (NTFS)"
+    return "warn", "TRIM ОТКЛЮЧЁН — SSD со временем начинает подвисать (запустите исправление)"
+
+def _volume_dirty():
+    """True/False/None по fsutil dirty query (парсим EN и RU варианты)."""
+    out, rc = run_native(["fsutil", "dirty", "query", _sysdrive()], timeout=30)
+    low = out.lower()
+    if "not dirty" in low or "не является грязным" in low or "не помечен" in low or ("не " in low and "грязн" in low):
+        return False
+    if "dirty" in low or "грязн" in low:
+        return True
+    return None
+
+def check_filesystem(progress=None, cancel=None):
+    """«Грязный» том + HealthStatus: признаки того, что нужен chkdsk."""
+    _report(progress, 20, "dirty-бит")
+    dirty = _volume_dirty()
+    _report(progress, 60, "HealthStatus тома")
+    letter = _sysdrive().rstrip(":\\") or "C"
+    health = run_ps(f"try {{ (Get-Volume -DriveLetter '{letter}').HealthStatus.ToString() }} catch {{ 'NA' }}",
+                    timeout=60).strip().splitlines()
+    health = health[-1].strip() if health else ""
+    _report(progress, 100)
+    if dirty:
+        return "error", "Том помечен как «грязный» — нужна проверка диска при загрузке (исправление)"
+    if health in ("Unhealthy",):
+        return "error", f"Состояние тома: {health}"
+    if health in ("Scan Needed", "Warning", "Spot Fix Needed"):
+        return "warn", f"Состояние тома: {health} — рекомендуется chkdsk"
+    if dirty is None and health not in ("Healthy",):
+        return "unknown", "Нет данных (нужны права администратора?)"
+    return "ok", "Том не «грязный», состояние Healthy"
+
 # Категории событий, важных для диагностики подвисаний
 _EVT_POWER = {("Microsoft-Windows-Kernel-Power", 41), ("EventLog", 6008),
               ("Microsoft-Windows-WER-SystemErrorReporting", 1001), ("BugCheck", 1001)}
@@ -358,12 +514,12 @@ _EVT_STORAGE = {("disk", 7), ("disk", 11), ("disk", 51), ("disk", 153),
 _EVT_GPU_PROVIDERS = {"Display", "nvlddmkm", "amdkmdag", "amdwddmg", "igfx"}
 _EVT_WHEA = "Microsoft-Windows-WHEA-Logger"
 _EVT_HANG = {("Application Hang", 1002)}
+_EVT_THROTTLE = {("Microsoft-Windows-Kernel-Processor-Power", 37), ("Microsoft-Windows-Kernel-Processor-Power", 38)}
 _EVT_NOISE = {("Microsoft-Windows-DistributedCOM", 10016), ("Microsoft-Windows-DistributedCOM", 10028)}
 _CAT_NAMES = {"power": "питание/BSOD", "storage": "диск/контроллер", "gpu": "видеодрайвер",
-              "whea": "WHEA (железо)", "hangs": "зависания приложений"}
+              "whea": "WHEA (железо)", "hangs": "зависания приложений", "throttle": "троттлинг ЦП"}
 
 def classify_events(events):
-    """Чистая функция: список событий -> (status, text, categories, other_top). Тестируется офлайн."""
     cats = {k: {"count": 0, "last": "", "samples": []} for k in _CAT_NAMES}
     other = {}
     for e in events:
@@ -384,6 +540,8 @@ def classify_events(events):
             cat = "whea"
         elif pair in _EVT_HANG:
             cat = "hangs"
+        elif pair in _EVT_THROTTLE:
+            cat = "throttle"
         if cat:
             c = cats[cat]
             c["count"] += 1
@@ -395,10 +553,10 @@ def classify_events(events):
             other[key] = other.get(key, 0) + 1
     other_top = sorted(other.items(), key=lambda kv: kv[1], reverse=True)[:5]
     hard = sum(cats[k]["count"] for k in ("power", "storage", "gpu", "whea"))
-    hangs, oth = cats["hangs"]["count"], sum(other.values())
+    hangs, oth, thr = cats["hangs"]["count"], sum(other.values()), cats["throttle"]["count"]
     if hard > 0:
         status = "error"
-    elif hangs >= 3 or oth >= 30 or hangs > 0:
+    elif hangs > 0 or thr > 0 or oth >= 30:
         status = "warn"
     else:
         status = "ok"
@@ -419,22 +577,32 @@ def _minidump_info():
     except OSError:
         return 0, None
 
-def check_event_log(days=7):
-    """Журналы System/Application за N дней: маркеры фризов, BSOD, сбросов диска, TDR, WHEA."""
-    cmd = (
-        f"$since=(Get-Date).AddDays(-{int(days)}); "
-        "$sys=@(Get-WinEvent -FilterHashtable @{LogName='System';Level=1,2;StartTime=$since} -MaxEvents 1500 -EA SilentlyContinue); "
-        "$ids=@(Get-WinEvent -FilterHashtable @{LogName='System';Id=41,6008,1001,4101,129,153,51,55,137,161,17,18,19;StartTime=$since} -MaxEvents 1500 -EA SilentlyContinue); "
-        "$app=@(Get-WinEvent -FilterHashtable @{LogName='Application';ProviderName='Application Hang';Id=1002;StartTime=$since} -MaxEvents 500 -EA SilentlyContinue); "
-        "$all=@($sys+$ids+$app) | Sort-Object LogName,RecordId -Unique; "
-        "$sel=@(foreach ($e in $all) { [pscustomobject]@{T=$e.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss'); "
-        "P=[string]$e.ProviderName; I=[int]$e.Id; L=[int]$e.Level; "
-        "M= if ($e.Message) { ($e.Message -split \"`r?`n\")[0] } else { '' }} }); "
-        "if ($sel.Count -eq 0) { '[]' } else { ConvertTo-Json -InputObject $sel -Compress -Depth 3 }")
-    events = ps_json(cmd, timeout=300)
-    if events is None:
+_EVT_SELECT = ("foreach ($e in {src}) {{ [pscustomobject]@{{T=$e.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss'); "
+               "P=[string]$e.ProviderName; I=[int]$e.Id; L=[int]$e.Level; "
+               "M= if ($e.Message) {{ ($e.Message -split \"`r?`n\")[0] }} else {{ '' }} }} }}")
+
+def _evt_query(since_stmt, filter_body, max_events, progress, pct, note):
+    _report(progress, pct, note)
+    src = f"@(Get-WinEvent -FilterHashtable {filter_body} -MaxEvents {max_events} -EA SilentlyContinue)"
+    body = _EVT_SELECT.replace("{src}", src).replace("{{", "{").replace("}}", "}")
+    cmd = since_stmt + f"$sel=@({body}); if ($sel.Count -eq 0) {{ '[]' }} else {{ ConvertTo-Json -InputObject $sel -Compress -Depth 3 }}"
+    return ps_json(cmd, timeout=300)
+
+def check_event_log(days=7, progress=None, cancel=None):
+    since = f"$since=(Get-Date).AddDays(-{int(days)}); "
+    q1 = _evt_query(since, "@{LogName='System';Level=1,2;StartTime=$since}", 1500, progress, 10, "System: ошибки")
+    q2 = _evt_query(since, "@{LogName='System';Id=41,6008,1001,4101,129,153,51,55,137,161,17,18,19,37;StartTime=$since}",
+                    1500, progress, 45, "System: маркеры фризов")
+    q3 = _evt_query(since, "@{LogName='Application';ProviderName='Application Hang';Id=1002;StartTime=$since}",
+                    500, progress, 75, "Application: зависания")
+    if q1 is None and q2 is None and q3 is None:
         return "unknown", "Не удалось прочитать журнал событий"
-    events = as_list(events)
+    merged = {}
+    for q in (q1, q2, q3):
+        for e in as_list(q):
+            if isinstance(e, dict):
+                merged[(e.get("T"), e.get("P"), e.get("I"))] = e
+    events = list(merged.values())
     status, text, cats, other_top = classify_events(events)
     for k, v in cats.items():
         for s in v["samples"]:
@@ -447,26 +615,28 @@ def check_event_log(days=7):
     if dumps:
         text += f"; дампов BSOD: {dumps} (последний {newest})"
         logger.info("minidumps: %s, последний %s", dumps, newest)
+    _report(progress, 100)
     return status, f"за {days} дн.: " + text
 
-def check_devices():
-    """Проблемные устройства (код != 0 в диспетчере) и подозрительно старые драйверы."""
-    data = ps_json(
-        "$bad=@(Get-CimInstance Win32_PnPEntity -EA SilentlyContinue | "
-        "Where-Object { $_.ConfigManagerErrorCode -ne 0 } | Select-Object Name,ConfigManagerErrorCode); "
-        "$drv=@(Get-CimInstance Win32_PnPSignedDriver -EA SilentlyContinue | "
-        "Where-Object { $_.DeviceClass -in 'DISPLAY','NET','HDC','SCSIADAPTER','DISKDRIVE','MEDIA' } | "
-        "Select-Object DeviceName,DeviceClass,DriverVersion,DriverDate,DriverProviderName); "
-        "[pscustomobject]@{Bad=$bad; Drivers=$drv} | ConvertTo-Json -Compress -Depth 4", timeout=180)
-    if not isinstance(data, dict):
+def check_devices(progress=None, cancel=None):
+    _report(progress, 15, "проблемные устройства")
+    bad = ps_json("@(Get-CimInstance Win32_PnPEntity -EA SilentlyContinue | "
+                  "Where-Object { $_.ConfigManagerErrorCode -ne 0 } | "
+                  "Select-Object Name,ConfigManagerErrorCode) | ConvertTo-Json -Compress", timeout=180)
+    _report(progress, 55, "драйверы")
+    drv = ps_json("@(Get-CimInstance Win32_PnPSignedDriver -EA SilentlyContinue | "
+                  "Where-Object { $_.DeviceClass -in 'DISPLAY','NET','HDC','SCSIADAPTER','DISKDRIVE','MEDIA' } | "
+                  "Select-Object DeviceName,DeviceClass,DriverVersion,DriverDate,DriverProviderName) "
+                  "| ConvertTo-Json -Compress -Depth 3", timeout=180)
+    if bad is None and drv is None:
         return "unknown", "Нет данных об устройствах"
-    bad = as_list(data.get("Bad"))
+    bad = as_list(bad)
     real = [d for d in bad if int(d.get("ConfigManagerErrorCode") or 0) != 22]
     disabled = [d for d in bad if int(d.get("ConfigManagerErrorCode") or 0) == 22]
     for d in real:
         logger.info("device problem: %s код %s", d.get("Name"), d.get("ConfigManagerErrorCode"))
     old = []
-    for d in as_list(data.get("Drivers")):
+    for d in as_list(drv):
         date = str(d.get("DriverDate") or "")[:8]
         prov = str(d.get("DriverProviderName") or "")
         if len(date) == 8 and date.isdigit() and "Microsoft" not in prov:
@@ -475,6 +645,7 @@ def check_devices():
                 old.append(f"{d.get('DeviceName')} ({date[:4]})")
     if old:
         logger.info("старые драйверы (>=6 лет): %s", "; ".join(old[:10]))
+    _report(progress, 100)
     if real:
         return "error", f"Проблемных устройств: {len(real)} (см. лог)"
     parts = []
@@ -486,16 +657,86 @@ def check_devices():
         return "warn", ", ".join(parts) + " (см. лог)"
     return "ok", "Проблемных устройств нет"
 
+def check_gpu(progress=None, cancel=None):
+    """HAGS (Hardware-accelerated GPU Scheduling): на части GPU даёт микрофризы."""
+    _report(progress, 40)
+    out = run_ps("(Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers' "
+                 "-Name HwSchMode -EA SilentlyContinue).HwSchMode", timeout=60).strip()
+    _report(progress, 100)
+    val = out.splitlines()[-1].strip() if out else ""
+    if val == "2":
+        return "warn", "HAGS включён — на некоторых GPU вызывает микрофризы (можно отключить, нужна перезагрузка)"
+    if val == "1":
+        return "ok", "HAGS отключён"
+    return "ok", "HAGS не поддерживается/нет данных"
+
+def check_sysmain(progress=None, cancel=None):
+    """SysMain (Superfetch): на HDD — частая причина фризов из-за фоновой предвыборки."""
+    _report(progress, 30, "служба")
+    info = ps_json("Get-Service SysMain -EA SilentlyContinue | Select-Object "
+                   "@{n='Status';e={$_.Status.ToString()}},@{n='StartType';e={$_.StartType.ToString()}} "
+                   "| ConvertTo-Json -Compress")
+    _report(progress, 70, "тип системного диска")
+    media = ps_json("@(Get-PhysicalDisk -EA SilentlyContinue | Select-Object -ExpandProperty MediaType) "
+                    "| ConvertTo-Json -Compress")
+    _report(progress, 100)
+    if not isinstance(info, dict):
+        return "ok", "Служба SysMain отсутствует"
+    st, start = info.get("Status"), info.get("StartType")
+    has_hdd = any(str(m) == "HDD" for m in as_list(media))
+    if start == "Disabled" or st != "Running":
+        return "ok", f"SysMain не активна ({st}/{start})"
+    if has_hdd:
+        return "warn", "SysMain работает, в системе есть HDD — возможны фризы (можно отключить)"
+    return "ok", "SysMain работает (SSD — обычно не мешает)"
+
+def check_startup(progress=None, cancel=None):
+    _report(progress, 30, "ключи Run")
+    data = ps_json(
+        "$run=@(); foreach ($k in 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run',"
+        "'HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run',"
+        "'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run') { "
+        "$p=Get-ItemProperty $k -EA SilentlyContinue; if ($p) { $p.PSObject.Properties | "
+        "Where-Object { $_.Name -notmatch '^PS' } | ForEach-Object { "
+        "$run += [pscustomobject]@{Name=$_.Name; Cmd=[string]$_.Value} } } }; "
+        "$sc=@(Get-CimInstance Win32_StartupCommand -EA SilentlyContinue | "
+        "Select-Object @{n='Name';e={$_.Name}},@{n='Cmd';e={[string]$_.Command}}); "
+        "[pscustomobject]@{Run=$run; Startup=$sc} | ConvertTo-Json -Compress -Depth 4", timeout=120)
+    _report(progress, 90)
+    if not isinstance(data, dict):
+        return "unknown", "Нет данных об автозагрузке"
+    seen, items = set(), []
+    for it in as_list(data.get("Run")) + as_list(data.get("Startup")):
+        key = (str(it.get("Name") or "").lower(), str(it.get("Cmd") or "").lower())
+        if key not in seen:
+            seen.add(key)
+            items.append(it)
+    for it in items:
+        logger.info("startup: %s -> %s", it.get("Name"), str(it.get("Cmd"))[:160])
+    _report(progress, 100)
+    n = len(items)
+    if n >= 15:
+        return "warn", f"{n} записей автозагрузки — отключите лишнее (Диспетчер задач → Автозагрузка)"
+    return "ok", f"{n} записей автозагрузки (список в логе)"
+
 _POWER_PLANS = {
     "381b4222-f694-41f0-9685-ff5bb260df2e": "Сбалансированная",
     "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c": "Высокая производительность",
     "a1841308-3541-4fab-bc81-f71556f20b4a": "Экономия энергии",
     "e9a42b02-d5df-448d-aa66-ad3f9c1c9c4b": "Максимальная производительность",
 }
+_USB_SUB, _USB_SET = "2a737441-1930-4402-8d77-b2bebba308a3", "48e6b7a6-50f5-4782-a5d4-53bb8f07e226"
+_PCIE_SUB, _PCIE_SET = "501a4d13-42af-4429-9fd1-a8218c268e20", "ee12f906-d277-404b-b6da-e5fa1a576df5"
 
-def check_power():
-    """Быстрый запуск, аптайм, ожидание перезагрузки, схема питания, температура ACPI."""
+def _power_ac_index(sub, setting):
+    """Текущий AC-индекс настройки питания: парсим 0xXXXXXXXX (не зависит от локали)."""
+    out, _ = run_native(["powercfg", "/q", "SCHEME_CURRENT", sub, setting], timeout=30)
+    m = re.findall(r"0x([0-9a-fA-F]{8})", out)
+    return int(m[0], 16) if m else None
+
+def check_power(progress=None, cancel=None):
     notes, status = [], "ok"
+    _report(progress, 10, "быстрый запуск/ожидание перезагрузки")
     info = ps_json(
         "$hb=(Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power' "
         "-Name HiberbootEnabled -EA SilentlyContinue).HiberbootEnabled; "
@@ -522,22 +763,34 @@ def check_power():
         if up_days >= 7:
             status = "warn"
             notes.append(f"аптайм {up_days:.0f} дн. — перезагрузите ПК")
+    _report(progress, 40, "схема питания")
     out, _ = run_native(["powercfg", "/getactivescheme"], timeout=30)
     m = re.search(r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})", out)
     if m:
         guid = m.group(1).lower()
-        plan = _POWER_PLANS.get(guid, guid)
-        logger.info("power scheme: %s", plan)
+        logger.info("power scheme: %s", _POWER_PLANS.get(guid, guid))
         if guid == "a1841308-3541-4fab-bc81-f71556f20b4a":
             status = "warn"
             notes.append("схема «Экономия энергии» (троттлинг)")
+    _report(progress, 65, "USB selective suspend")
+    usb = _power_ac_index(_USB_SUB, _USB_SET)
+    if usb is not None and usb != 0:
+        status = "warn"
+        notes.append("USB selective suspend ВКЛ (фризы USB/звука)")
+    _report(progress, 85, "PCIe ASPM")
+    pcie = _power_ac_index(_PCIE_SUB, _PCIE_SET)
+    if pcie is not None and pcie != 0:
+        status = "warn"
+        notes.append("PCIe ASPM ВКЛ (DPC-задержки шины)")
+    _report(progress, 100)
     return status, "; ".join(notes) if notes else "Настройки питания в порядке"
 
-def check_windows_update():
-    """wuauserv на Win11 — trigger-start: остановленная служба с типом Manual — это НОРМА."""
+def check_windows_update(progress=None, cancel=None):
+    _report(progress, 40)
     info = ps_json("Get-Service wuauserv | Select-Object "
                    "@{n='Status';e={$_.Status.ToString()}},@{n='StartType';e={$_.StartType.ToString()}} "
                    "| ConvertTo-Json -Compress")
+    _report(progress, 100)
     if not isinstance(info, dict):
         return "unknown", "Не удалось получить статус службы"
     st, start = info.get("Status"), info.get("StartType")
@@ -547,20 +800,24 @@ def check_windows_update():
         return "ok", "Служба запущена"
     return "ok", f"Остановлена, тип запуска {start} — нормально (запуск по требованию)"
 
-def check_defender():
+def check_defender(progress=None, cancel=None):
+    _report(progress, 40)
     out = run_ps("try { (Get-MpComputerStatus).RealTimeProtectionEnabled } catch { 'NA' }", timeout=120)
+    _report(progress, 100)
     if "True" in out:
         return "ok", "Защита в реальном времени включена"
     if "False" in out:
         return "error", "Защита в реальном времени отключена"
     return "unknown", "Не удалось определить (сторонний антивирус?)"
 
-def check_network():
+def check_network(progress=None, cancel=None):
+    _report(progress, 20, "адаптеры и пинг")
     data = ps_json(
         "$up=@(Get-NetAdapter -EA SilentlyContinue | Where-Object Status -eq 'Up'); $ping=$false; "
         "if ($up.Count -gt 0) { foreach ($t in '77.88.8.8','8.8.8.8','1.1.1.1') { "
         "if (Test-Connection $t -Count 1 -Quiet -EA SilentlyContinue) { $ping=$true; break } } }; "
         "[pscustomobject]@{Adapters=$up.Count; Internet=$ping} | ConvertTo-Json -Compress", timeout=120)
+    _report(progress, 100)
     if not isinstance(data, dict):
         return "unknown", "Не удалось проверить сеть"
     if not data.get("Adapters"):
@@ -569,11 +826,28 @@ def check_network():
         return "ok", "Есть подключение к интернету"
     return "error", "Адаптер активен, но интернет недоступен (пинги не проходят)"
 
-def check_system_files():
-    """Repair-WindowsImage вместо dism.exe: результат — enum, не зависит от языка ОС."""
-    out = run_ps("try { (Repair-WindowsImage -Online -ScanHealth).ImageHealthState.ToString() } "
-                 "catch { 'ERR: ' + $_.Exception.Message }", timeout=1500)
-    val = out.strip().splitlines()[-1].strip() if out.strip() else ""
+def _image_health():
+    out = run_ps("try { (Repair-WindowsImage -Online -CheckHealth).ImageHealthState.ToString() } catch { 'ERR' }",
+                 timeout=120)
+    return out.strip().splitlines()[-1].strip() if out.strip() else ""
+
+def check_system_files(progress=None, cancel=None):
+    """DISM ScanHealth с РЕАЛЬНЫМ прогрессом (dism.exe /English), вердикт — по CheckHealth (enum)."""
+    _report(progress, 2, "DISM ScanHealth")
+    rc, text = run_stream(["dism", "/Online", "/Cleanup-Image", "/ScanHealth", "/English"],
+                          progress=progress, timeout=2400, pct_from=2, pct_to=90, cancel=cancel)
+    logger.info("DISM ScanHealth rc=%s tail=%s", rc, text[-400:])
+    _report(progress, 93, "итоговое состояние")
+    val = _image_health()
+    if val not in ("Healthy", "Repairable", "NonRepairable"):
+        low = text.lower()
+        if "no component store corruption detected" in low:
+            val = "Healthy"
+        elif "non-repairable" in low or "not repairable" in low:
+            val = "NonRepairable"
+        elif "repairable" in low:
+            val = "Repairable"
+    _report(progress, 100)
     if val == "Healthy":
         return "ok", "Повреждений хранилища компонентов не обнаружено"
     if val == "Repairable":
@@ -582,38 +856,50 @@ def check_system_files():
         return "error", "Хранилище повреждено неисправимо (нужен источник восстановления)"
     return "unknown", "Результат неопределён (см. лог; нужны права администратора)"
 
-def check_temp_files():
+def check_temp_files(progress=None, cancel=None):
     total = 0
-    for d in temp_dir_candidates():
-        if os.path.isdir(d):
-            for root, _dirs, files in _walk_safe(d):
-                for f in files:
-                    try:
-                        total += os.path.getsize(os.path.join(root, f))
-                    except OSError:
-                        pass
+    dirs = [d for d in temp_dir_candidates() if os.path.isdir(d)]
+    for i, d in enumerate(dirs):
+        _report(progress, 10 + 80 * i / max(1, len(dirs)), os.path.basename(d) or d)
+        for root, _dirs, files in _walk_safe(d):
+            for f in files:
+                try:
+                    total += os.path.getsize(os.path.join(root, f))
+                except OSError:
+                    pass
     mb = total / 2**20
+    _report(progress, 100)
     text = f"~{mb:.0f} МБ временных файлов"
     return ("warn", text) if mb > 2048 else ("ok", text)
 
 # ---------- ИСПРАВЛЕНИЯ ----------
+# Сигнатура у всех: (progress=None, cancel=None) -> текст результата
 
-def fix_windows_update():
+def fix_windows_update(progress=None, cancel=None):
+    _report(progress, 20)
     info = ps_json("Get-Service wuauserv | Select-Object "
                    "@{n='StartType';e={$_.StartType.ToString()}} | ConvertTo-Json -Compress")
     if isinstance(info, dict) and info.get("StartType") != "Disabled":
+        _report(progress, 100)
         return "Служба не отключена — вмешательство не требуется (запустится по требованию)."
-    for c in ["Set-Service wuauserv -StartupType Manual",
-              "Start-Service wuauserv -EA SilentlyContinue",
-              "Set-Service bits -StartupType Manual -EA SilentlyContinue",
-              "Start-Service bits -EA SilentlyContinue",
-              "Start-Service cryptsvc -EA SilentlyContinue"]:
+    cmds = ["Set-Service wuauserv -StartupType Manual",
+            "Start-Service wuauserv -EA SilentlyContinue",
+            "Set-Service bits -StartupType Manual -EA SilentlyContinue",
+            "Start-Service bits -EA SilentlyContinue",
+            "Start-Service cryptsvc -EA SilentlyContinue"]
+    for i, c in enumerate(cmds):
+        _report(progress, 30 + 60 * i / len(cmds))
         run_ps(c, timeout=120)
+    _report(progress, 100)
     return "Тип запуска wuauserv восстановлен (Manual), службы запущены."
 
-def fix_defender():
+def fix_defender(progress=None, cancel=None):
+    _report(progress, 30)
     run_ps("Set-MpPreference -DisableRealtimeMonitoring $false -EA SilentlyContinue", timeout=120)
-    if "True" in run_ps("try { (Get-MpComputerStatus).RealTimeProtectionEnabled } catch { 'NA' }", timeout=120):
+    _report(progress, 70)
+    ok = "True" in run_ps("try { (Get-MpComputerStatus).RealTimeProtectionEnabled } catch { 'NA' }", timeout=120)
+    _report(progress, 100)
+    if ok:
         return "Защита в реальном времени включена."
     return "Не удалось включить (Tamper Protection/политики). Включите вручную в «Безопасность Windows»."
 
@@ -629,22 +915,23 @@ def _scan_cbs_log():
     except OSError:
         return None
 
-def fix_system_files():
-    out = run_ps("try { (Repair-WindowsImage -Online -RestoreHealth).ImageHealthState.ToString() } "
-                 "catch { 'ERR: ' + $_.Exception.Message }", timeout=2400)
-    ok = out.strip().splitlines()[-1].strip() == "Healthy" if out.strip() else False
+def fix_system_files(progress=None, cancel=None):
+    """DISM RestoreHealth (прогресс 1–60%) → SFC /scannow (64–96%) → вердикт по CBS.log."""
+    _report(progress, 1, "DISM RestoreHealth")
+    rc, text = run_stream(["dism", "/Online", "/Cleanup-Image", "/RestoreHealth", "/NoRestart", "/English"],
+                          progress=progress, timeout=3600, pct_from=1, pct_to=60, cancel=cancel)
+    logger.info("DISM RestoreHealth rc=%s tail=%s", rc, text[-400:])
+    _report(progress, 62, "проверка состояния")
+    val = _image_health()
+    ok = val == "Healthy" or "restore operation completed successfully" in text.lower()
     msg = "DISM: восстановление завершено успешно. " if ok else "DISM: завершилось с замечаниями (см. лог). "
-    logger.info("RestoreHealth output: %s", out.strip()[:500])
-    # SFC: результат — по CBS.log (он всегда на английском, не зависит от локали)
-    try:
-        r = subprocess.run(["sfc", "/scannow"], capture_output=True, timeout=2400,
-                           creationflags=CREATE_NO_WINDOW if IS_WIN else 0)
-        raw = r.stdout or b""
-        text = raw.decode("utf-16-le", errors="replace") if b"\x00" in raw[:200] else raw.decode("utf-8", errors="replace")
-        logger.info("SFC output: %s", text.strip()[:500])
-    except Exception as e:
-        msg += f"SFC: ошибка запуска ({e})."
-        return msg
+    if cancel is not None and cancel.is_set():
+        return msg + "Отменено пользователем."
+    _report(progress, 64, "SFC /scannow")
+    rc2, text2 = run_stream(["sfc", "/scannow"], progress=progress, timeout=2400,
+                            pct_from=64, pct_to=96, cancel=cancel)
+    logger.info("SFC rc=%s tail=%s", rc2, text2[-400:])
+    _report(progress, 98, "анализ CBS.log")
     bad = _scan_cbs_log()
     if bad is None:
         msg += "SFC выполнен; подробности в %WinDir%\\Logs\\CBS\\CBS.log."
@@ -652,57 +939,127 @@ def fix_system_files():
         msg += "SFC: неисправимых файлов не найдено (по CBS.log)."
     else:
         msg += f"SFC: {bad} записей «Cannot repair» в CBS.log — возможен repair install (обновление поверх)."
+    _report(progress, 100)
     return msg
 
-def fix_network():
+def fix_network(progress=None, cancel=None):
+    _report(progress, 15, "flushdns")
     run_native(["ipconfig", "/flushdns"], timeout=60)
+    _report(progress, 45, "winsock reset")
     run_native(["netsh", "winsock", "reset"], timeout=120)
+    _report(progress, 80, "ip reset")
     run_native(["netsh", "int", "ip", "reset"], timeout=120)
+    _report(progress, 100)
     return "Сброс сетевых настроек выполнен. ТРЕБУЕТСЯ перезагрузка."
 
-def fix_memory():
+def fix_memory(progress=None, cancel=None):
+    _report(progress, 40)
     out = run_ps("$cs=Get-CimInstance Win32_ComputerSystem; "
                  "if (-not $cs.AutomaticManagedPagefile) { "
                  "Set-CimInstance -InputObject $cs -Property @{AutomaticManagedPagefile=$true}; 'ENABLED' } "
                  "else { 'ALREADY' }", timeout=120)
+    _report(progress, 100)
     if "ENABLED" in out:
         return "Автоматическое управление файлом подкачки включено. Перезагрузите ПК."
     if "ALREADY" in out:
         return "Файл подкачки уже управляется системой — изменений не требуется."
     return "Не удалось изменить настройки подкачки (см. лог)."
 
-def fix_power():
+def fix_power(progress=None, cancel=None):
+    """Быстрый запуск OFF + USB selective suspend OFF + PCIe ASPM OFF (на AC). Всё обратимо."""
+    msgs = []
+    _report(progress, 15, "быстрый запуск")
     out = run_ps("$k='HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power'; "
                  "$v=(Get-ItemProperty $k -Name HiberbootEnabled -EA SilentlyContinue).HiberbootEnabled; "
                  "if ($v -eq 1) { Set-ItemProperty $k -Name HiberbootEnabled -Value 0; 'DISABLED' } "
                  "else { 'ALREADY' }", timeout=60)
-    if "DISABLED" in out:
-        return "Быстрый запуск отключён (обратимо: галочка в панели управления или powercfg /h on)."
-    return "Быстрый запуск уже отключён или недоступен."
+    msgs.append("Быстрый запуск отключён." if "DISABLED" in out else "Быстрый запуск уже отключён/недоступен.")
+    _report(progress, 45, "USB selective suspend OFF")
+    _, rc1 = run_native(["powercfg", "/setacvalueindex", "SCHEME_CURRENT", _USB_SUB, _USB_SET, "0"], timeout=30)
+    msgs.append("USB selective suspend отключён (AC)." if rc1 == 0 else "USB suspend: не удалось.")
+    _report(progress, 70, "PCIe ASPM OFF")
+    _, rc2 = run_native(["powercfg", "/setacvalueindex", "SCHEME_CURRENT", _PCIE_SUB, _PCIE_SET, "0"], timeout=30)
+    msgs.append("PCIe ASPM отключён (AC)." if rc2 == 0 else "PCIe ASPM: не удалось.")
+    _report(progress, 90, "применение схемы")
+    run_native(["powercfg", "/setactive", "SCHEME_CURRENT"], timeout=30)
+    _report(progress, 100)
+    msgs.append("Вернуть: powercfg /setacvalueindex SCHEME_CURRENT <GUID> <GUID> 1.")
+    return " ".join(msgs)
 
-def clean_temp_files(max_age_days=1):
-    """Безопасная очистка: только файлы старше N дней, без входа в junction/symlink.
-    Возвращает (удалено_файлов, освобождено_байт, ошибок)."""
+def fix_trim(progress=None, cancel=None):
+    _report(progress, 30)
+    out, _ = run_native(["fsutil", "behavior", "query", "DisableDeleteNotify"], timeout=30)
+    m = re.search(r"DisableDeleteNotify\s*=\s*(\d)", out, re.IGNORECASE)
+    if m and m.group(1) == "0":
+        _report(progress, 100)
+        return "TRIM уже включён — изменений не требуется."
+    _report(progress, 60)
+    out, rc = run_native(["fsutil", "behavior", "set", "DisableDeleteNotify", "0"], timeout=30)
+    _report(progress, 100)
+    if rc == 0:
+        return "TRIM включён (NTFS). Эффект накопительный: фризы SSD уменьшатся со временем."
+    return "Не удалось включить TRIM (нужны права администратора)."
+
+def fix_filesystem(progress=None, cancel=None):
+    _report(progress, 30, "проверка dirty-бита")
+    dirty = _volume_dirty()
+    if dirty is False:
+        _report(progress, 100)
+        return "Том не «грязный» — планирование chkdsk не требуется."
+    _report(progress, 60, "chkntfs /c")
+    out, rc = run_native(["chkntfs", "/c", _sysdrive()], timeout=60)
+    _report(progress, 100)
+    if rc == 0:
+        return ("Проверка диска (chkdsk) запланирована на следующую загрузку. Перезагрузите ПК "
+                "(может занять долго). Отмена: chkntfs /d.")
+    return "Не удалось запланировать проверку (нужны права администратора)."
+
+def fix_sysmain(progress=None, cancel=None):
+    _report(progress, 30, "остановка SysMain")
+    out = run_ps("$s=Get-Service SysMain -EA SilentlyContinue; "
+                 "if ($s -and $s.StartType.ToString() -eq 'Disabled') { 'ALREADY' } "
+                 "elseif ($s) { Stop-Service SysMain -Force -EA SilentlyContinue; "
+                 "Set-Service SysMain -StartupType Disabled; 'DISABLED' } else { 'ABSENT' }", timeout=120)
+    _report(progress, 100)
+    if "DISABLED" in out:
+        return "SysMain остановлена и отключена. Вернуть: Set-Service SysMain -StartupType Automatic; Start-Service SysMain."
+    if "ALREADY" in out:
+        return "SysMain уже отключена."
+    return "Служба SysMain отсутствует."
+
+def fix_gpu(progress=None, cancel=None):
+    _report(progress, 40)
+    out = run_ps("$k='HKLM:\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers'; "
+                 "$v=(Get-ItemProperty $k -Name HwSchMode -EA SilentlyContinue).HwSchMode; "
+                 "if ($v -eq 2) { Set-ItemProperty $k -Name HwSchMode -Value 1; 'DISABLED' } "
+                 "else { 'ALREADY' }", timeout=60)
+    _report(progress, 100)
+    if "DISABLED" in out:
+        return "HAGS отключён. Перезагрузите ПК (вернуть: HwSchMode=2 или переключатель в Параметрах экрана)."
+    return "HAGS уже отключён или не поддерживается — изменений не требуется."
+
+def clean_temp_files(max_age_days=1, progress=None):
+    """Только файлы старше N дней, без входа в junction/symlink. (удалено, байт, ошибок)."""
     cutoff = time.time() - max_age_days * 86400
     removed = freed = errors = 0
-    for d in temp_dir_candidates():
-        if not os.path.isdir(d) or is_reparse(d):
-            continue
+    dirs = [d for d in temp_dir_candidates() if os.path.isdir(d) and not is_reparse(d)]
+    for i, d in enumerate(dirs):
+        _report(progress, 5 + 85 * i / max(1, len(dirs)), os.path.basename(d) or d)
         for root, _dirs, files in _walk_safe(d):
             for f in files:
-                p = os.path.join(root, f)
+                pth = os.path.join(root, f)
                 try:
-                    if is_reparse(p):
+                    if is_reparse(pth):
                         continue
-                    st = os.stat(p)
+                    st = os.stat(pth)
                     if st.st_mtime < cutoff:
                         size = st.st_size
-                        os.remove(p)
+                        os.remove(pth)
                         removed += 1
                         freed += size
                 except OSError:
                     errors += 1
-        for root, dirs, files in os.walk(d, topdown=False, onerror=lambda e: None):
+        for root, dirs2, files in os.walk(d, topdown=False, onerror=lambda e: None):
             if root == d:
                 continue
             try:
@@ -710,17 +1067,32 @@ def clean_temp_files(max_age_days=1):
                     os.rmdir(root)
             except OSError:
                 pass
+    _report(progress, 100)
     return removed, freed, errors
 
-def fix_temp_files():
-    removed, freed, errors = clean_temp_files(1)
+def fix_temp_files(progress=None, cancel=None):
+    removed, freed, errors = clean_temp_files(1, progress=progress)
     return f"Удалено {removed} файлов (~{freed / 2**20:.0f} МБ), пропущено (заняты/нет доступа): {errors}."
 
 # ---------- МОНИТОР ПОДВИСАНИЙ ----------
 
+def _foreground_proc():
+    """Имя процесса активного окна в момент фриза (жертва, помогает понять контекст)."""
+    if not IS_WIN or psutil is None:
+        return ""
+    try:
+        import ctypes.wintypes as wt
+        u = ctypes.windll.user32
+        hwnd = u.GetForegroundWindow()
+        pid = wt.DWORD()
+        u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return psutil.Process(pid.value).name()
+    except Exception:
+        return ""
+
 class StallMonitor:
-    """Ловит «замирания» системы: если sleep(0.1) фактически длился >= threshold —
-    планировщик/ядро были заняты (DPC/ISR, диск, память). Пишет CSV со снимком виновников."""
+    """Ловит «замирания»: sleep(0.1) фактически длился >= threshold → фризы планировщика.
+    CSV: время, длительность, ЦП, ОЗУ, загрузка диска, активное окно, топ-процессы."""
 
     def __init__(self, threshold=0.5, interval=0.1, log=None, csv_path=None,
                  sleep=time.sleep, clock=time.perf_counter, snapshot=None):
@@ -750,12 +1122,18 @@ class StallMonitor:
                  f"суммарно: {s['total']:.1f} с. Отметки времени сверьте с журналом событий.")
 
     def _default_snapshot(self):
-        snap = {"cpu": -1, "ram": -1, "top": ""}
+        snap = {"cpu": -1, "ram": -1, "disk": -1, "fg": "", "top": ""}
         if psutil is None:
             return snap
         try:
             snap["cpu"] = psutil.cpu_percent(None)
             snap["ram"] = psutil.virtual_memory().percent
+            snap["fg"] = _foreground_proc()
+            try:
+                io1 = psutil.disk_io_counters()
+            except Exception:
+                io1 = None
+            t1 = time.perf_counter()
             procs = list(psutil.process_iter(["name"]))
             for p in procs:
                 try:
@@ -763,6 +1141,14 @@ class StallMonitor:
                 except Exception:
                     pass
             time.sleep(0.3)
+            dt_ms = max(1.0, (time.perf_counter() - t1) * 1000)
+            try:
+                io2 = psutil.disk_io_counters()
+                if io1 is not None and io2 is not None:
+                    busy = ((io2.read_time - io1.read_time) + (io2.write_time - io1.write_time)) / dt_ms * 100
+                    snap["disk"] = round(max(0.0, min(100.0, busy)))
+            except Exception:
+                pass
             ncpu = psutil.cpu_count() or 1
             rows = []
             for p in procs:
@@ -782,8 +1168,9 @@ class StallMonitor:
             with open(self.csv_path, "a", newline="", encoding="utf-8") as f:
                 w = csv.writer(f, delimiter=";")
                 if new:
-                    w.writerow(["time", "stall_s", "cpu_pct", "ram_pct", "top_processes"])
-                w.writerow([ts, f"{stall:.2f}", snap.get("cpu", -1), snap.get("ram", -1), snap.get("top", "")])
+                    w.writerow(["time", "stall_s", "cpu_pct", "ram_pct", "disk_busy_pct", "foreground", "top_processes"])
+                w.writerow([ts, f"{stall:.2f}", snap.get("cpu", -1), snap.get("ram", -1),
+                            snap.get("disk", -1), snap.get("fg", ""), snap.get("top", "")])
         except OSError as e:
             logger.warning("stall csv: %s", e)
 
@@ -805,7 +1192,8 @@ class StallMonitor:
                 snap = self._snapshot()
                 self._write_row(ts, stall, snap)
                 self.log(f"[МОНИТОР] ПОДВИСАНИЕ {stall:.2f} с в {ts} | "
-                         f"ЦП {snap.get('cpu', -1):.0f}%, ОЗУ {snap.get('ram', -1):.0f}% | {snap.get('top', '')}")
+                         f"ЦП {snap.get('cpu', -1):.0f}%, ОЗУ {snap.get('ram', -1):.0f}%, "
+                         f"диск {snap.get('disk', -1)}% | окно: {snap.get('fg', '')} | {snap.get('top', '')}")
 
 # ---------- РЕЕСТР ПРОВЕРОК ----------
 
@@ -815,9 +1203,14 @@ CHECKS = [
     ("cpu",         "Загрузка ЦП и топ-процессы",         check_cpu_load,     None),
     ("diskhealth",  "Здоровье дисков (SMART)",            check_disk_health,  None),
     ("disklatency", "Латентность диска (фризы)",          check_disk_latency, None),
+    ("trim",        "TRIM для SSD",                       check_trim,         fix_trim),
+    ("filesystem",  "Файловая система / chkdsk",          check_filesystem,   fix_filesystem),
     ("events",      "Журнал событий: маркеры подвисаний", check_event_log,    None),
     ("devices",     "Устройства и драйверы",              check_devices,      None),
-    ("power",       "Питание, быстрый запуск, аптайм",    check_power,        fix_power),
+    ("gpu",         "Планирование GPU (HAGS)",            check_gpu,          fix_gpu),
+    ("sysmain",     "SysMain / Superfetch (HDD)",         check_sysmain,      fix_sysmain),
+    ("startup",     "Автозагрузка",                       check_startup,      None),
+    ("power",       "Питание: быстрый запуск, USB, PCIe", check_power,        fix_power),
     ("wu",          "Служба Windows Update",              check_windows_update, fix_windows_update),
     ("defender",    "Защита Microsoft Defender",          check_defender,     fix_defender),
     ("network",     "Сеть и интернет",                    check_network,      fix_network),
@@ -834,6 +1227,15 @@ STATUS_LABELS = {
 
 # ---------- CLI ----------
 
+def _make_cli_progress():
+    state = {"bucket": -1}
+    def cb(pct, note=""):
+        b = int(pct) // 10
+        if b > state["bucket"] or pct >= 100:
+            state["bucket"] = b
+            print(f"    {pct:5.1f}% {note}".rstrip(), flush=True)
+    return cb
+
 def run_cli(monitor_minutes=0.0, threshold=0.5):
     if monitor_minutes > 0:
         mon = StallMonitor(threshold=threshold, log=lambda m: print(m, flush=True))
@@ -848,8 +1250,9 @@ def run_cli(monitor_minutes=0.0, threshold=0.5):
     print(f"Администратор: {'да' if is_admin() else 'НЕТ (часть проверок недоступна)'}")
     problems = 0
     for key, title, fn, _fix in CHECKS:
+        print(f"• {title}", flush=True)
         try:
-            status, text = fn()
+            status, text = fn(progress=_make_cli_progress())
         except Exception as e:
             status, text = "unknown", f"Ошибка: {e}"
         label = STATUS_LABELS.get(status, ("?",))[0]
@@ -870,12 +1273,13 @@ def run_gui():
         def __init__(self):
             super().__init__()
             self.title(f"CHECK_WIN — Диагностика Windows 11 и поиск причин подвисаний (v{APP_VERSION})")
-            self.geometry("980x820")
-            self.minsize(900, 700)
+            self.geometry("1150x930")
+            self.minsize(1020, 780)
             self.ui_queue = queue.Queue()
             self.cancel_event = threading.Event()
             self.monitor = None
             self.check_vars, self.status_labels, self.result_labels = {}, {}, {}
+            self.progress_bars, self.progress_vars = {}, {}
             self._build_ui()
             self.after(100, self._poll)
             self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -889,7 +1293,6 @@ def run_gui():
                         return
                     messagebox.showwarning("UAC", "Не удалось повысить права. Запустите вручную.")
 
-        # --- поток-безопасный вывод: воркеры шлют только в очередь ---
         def _log(self, msg):
             logger.info(msg)
             self.ui_queue.put(("log", msg))
@@ -913,6 +1316,13 @@ def run_gui():
                         label, color = STATUS_LABELS.get(status, ("?", "#000"))
                         self.status_labels[key].configure(text=label, foreground=color)
                         self.result_labels[key].configure(text=text)
+                        self.progress_bars[key].configure(value=100 if status != "unknown" else 0)
+                        self.progress_vars[key].set("" if status != "unknown" else "?")
+                    elif kind == "progress":
+                        _, key, pct, note = item
+                        self.progress_bars[key].configure(value=pct)
+                        self.progress_vars[key].set(f"{pct:.0f}%")
+                        self.result_labels[key].configure(text=(f"{pct:.0f}% — {note}" if note else f"{pct:.0f}%"))
                     elif kind == "bar":
                         self.status_var.set(item[1])
                     elif kind == "busy":
@@ -930,12 +1340,14 @@ def run_gui():
         def _build_ui(self):
             top = ttk.Frame(self, padding=8)
             top.pack(fill="x")
-            self.btn_check = ttk.Button(top, text="Проверить всё", command=self.run_all_checks)
+            self.btn_check = ttk.Button(top, text="Проверить выбранные", command=self.run_all_checks)
             self.btn_check.pack(side="left", padx=(0, 6))
             self.btn_fix = ttk.Button(top, text="Исправить выбранное", command=self.run_fixes)
             self.btn_fix.pack(side="left", padx=6)
             self.btn_cancel = ttk.Button(top, text="Отмена", command=self.cancel_event.set, state="disabled")
             self.btn_cancel.pack(side="left", padx=6)
+            ttk.Button(top, text="Выбрать все", command=lambda: self._select_all(True)).pack(side="left", padx=(16, 2))
+            ttk.Button(top, text="Снять все", command=lambda: self._select_all(False)).pack(side="left", padx=2)
             ttk.Button(top, text="Открыть логи", command=self._open_logs).pack(side="left", padx=6)
             ttk.Button(top, text="Выход", command=self._on_close).pack(side="right")
 
@@ -947,39 +1359,49 @@ def run_gui():
             self.thresh_var = tk.StringVar(value="0.5")
             ttk.Spinbox(mon, from_=0.2, to=5.0, increment=0.1, width=5,
                         textvariable=self.thresh_var).pack(side="left")
-            ttk.Label(mon, text="Оставьте работать до следующего подвисания; затем «Проверить всё» "
+            ttk.Label(mon, text="Оставьте работать до следующего подвисания; затем «Проверить выбранные» "
                                 "и сверьте отметки со журналом событий.", foreground="#616161").pack(side="left", padx=12)
 
             table = ttk.Frame(self, padding=(8, 0))
             table.pack(fill="x")
             table.columnconfigure(1, weight=1)
             hf = ("Segoe UI", 9, "bold")
-            ttk.Label(table, text="Испр.", font=hf).grid(row=0, column=0, sticky="w", padx=(0, 6))
+            ttk.Label(table, text="✓", font=hf).grid(row=0, column=0, sticky="w", padx=(0, 6))
             ttk.Label(table, text="Проверка", font=hf).grid(row=0, column=1, sticky="w")
-            ttk.Label(table, text="Статус", font=hf).grid(row=0, column=2, sticky="w", padx=6)
-            ttk.Label(table, text="Результат", font=hf).grid(row=0, column=3, sticky="w")
+            ttk.Label(table, text="Испр.", font=hf).grid(row=0, column=2, sticky="w", padx=6)
+            ttk.Label(table, text="Статус", font=hf).grid(row=0, column=3, sticky="w", padx=6)
+            ttk.Label(table, text="Прогресс", font=hf).grid(row=0, column=4, sticky="w", padx=6)
+            ttk.Label(table, text="Результат", font=hf).grid(row=0, column=5, sticky="w")
             for i, (key, title, _c, fix) in enumerate(CHECKS, start=1):
-                var = tk.BooleanVar(value=fix is not None)
+                var = tk.BooleanVar(value=True)   # галочка активна у КАЖДОГО пункта
                 self.check_vars[key] = var
-                cb = ttk.Checkbutton(table, variable=var)
-                cb.grid(row=i, column=0, sticky="w", padx=(0, 6))
-                if fix is None:
-                    cb.configure(state="disabled")
+                ttk.Checkbutton(table, variable=var).grid(row=i, column=0, sticky="w", padx=(0, 6))
                 ttk.Label(table, text=title).grid(row=i, column=1, sticky="w")
+                ttk.Label(table, text="да" if fix else "—", foreground="#2e7d32" if fix else "#9e9e9e").grid(
+                    row=i, column=2, sticky="w", padx=6)
                 st = ttk.Label(table, text="—", foreground="#616161")
-                st.grid(row=i, column=2, sticky="w", padx=6)
-                res = ttk.Label(table, text="не проверялось", foreground="#616161", wraplength=520, justify="left")
-                res.grid(row=i, column=3, sticky="w")
+                st.grid(row=i, column=3, sticky="w", padx=6)
+                pb = ttk.Progressbar(table, orient="horizontal", length=110, mode="determinate", maximum=100)
+                pb.grid(row=i, column=4, sticky="w", padx=6, pady=1)
+                pv = tk.StringVar(value="")
+                ttk.Label(table, textvariable=pv, width=5).grid(row=i, column=4, sticky="e", padx=(0, 8))
+                res = ttk.Label(table, text="не проверялось", foreground="#616161", wraplength=430, justify="left")
+                res.grid(row=i, column=5, sticky="w")
                 self.status_labels[key], self.result_labels[key] = st, res
+                self.progress_bars[key], self.progress_vars[key] = pb, pv
 
             lf = ttk.LabelFrame(self, text="Лог", padding=6)
             lf.pack(fill="both", expand=True, padx=8, pady=8)
-            self.log_widget = scrolledtext.ScrolledText(lf, height=10, state="disabled",
+            self.log_widget = scrolledtext.ScrolledText(lf, height=8, state="disabled",
                                                         font=("Consolas", 9), wrap="word")
             self.log_widget.pack(fill="both", expand=True)
             self.status_var = tk.StringVar(value="Готово к работе.")
             ttk.Label(self, textvariable=self.status_var, relief="sunken", anchor="w",
                       padding=4).pack(fill="x", side="bottom")
+
+        def _select_all(self, value):
+            for var in self.check_vars.values():
+                var.set(value)
 
         def _open_logs(self):
             try:
@@ -1001,25 +1423,36 @@ def run_gui():
                 self.monitor = None
                 self.btn_mon.configure(text="Запустить монитор")
 
+        def _progress_cb(self, key):
+            def cb(pct, note=""):
+                self._ui("progress", key, pct, note)
+            return cb
+
         def run_all_checks(self):
+            selected = [(k, t, f, fx) for k, t, f, fx in CHECKS if self.check_vars[k].get()]
+            if not selected:
+                messagebox.showinfo("Нечего проверять", "Отметьте галочками хотя бы один пункт.")
+                return
             self.cancel_event.clear()
             self._ui("busy", True)
             self._ui("bar", "Выполняется проверка... (DISM может занять несколько минут)")
-            for key, *_ in CHECKS:
-                self._ui("status", key, "unknown", "в очереди...")
-            threading.Thread(target=self._checks_worker, daemon=True).start()
+            for key, *_ in selected:
+                self._ui("progress", key, 0, "в очереди...")
+            threading.Thread(target=self._checks_worker, args=(selected,), daemon=True).start()
 
-        def _checks_worker(self):
+        def _checks_worker(self, selected):
             problems = 0
+            n = len(selected)
             try:
-                for key, title, fn, _fix in CHECKS:
+                for i, (key, title, fn, _fix) in enumerate(selected, start=1):
                     if self.cancel_event.is_set():
-                        self._log("Проверка отменена (текущая команда может доработать в фоне).")
+                        self._log("Проверка отменена пользователем.")
                         break
-                    self._ui("status", key, "unknown", "проверяется...")
+                    self._ui("bar", f"[{i}/{n}] {title}")
+                    self._ui("progress", key, 0, "проверяется...")
                     self._log(f"Проверка: {title}...")
                     try:
-                        status, text = fn()
+                        status, text = fn(progress=self._progress_cb(key), cancel=self.cancel_event)
                     except Exception as e:
                         status, text = "unknown", f"Ошибка: {e}"
                     self._ui("status", key, status, text)
@@ -1033,10 +1466,11 @@ def run_gui():
         def run_fixes(self):
             selected = [(k, t, f) for k, t, _c, f in CHECKS if self.check_vars[k].get() and f]
             if not selected:
-                messagebox.showinfo("Нечего исправлять", "Не выбрано ни одной проверки с исправлением.")
+                messagebox.showinfo("Нечего исправлять",
+                                    "У отмеченных пунктов нет автоисправления (колонка «Испр.» = «да»).")
                 return
-            warn = ("\n\nВНИМАНИЕ: «Сеть» сбрасывает Winsock/IP (нужна перезагрузка), "
-                    "«Системные файлы» запускает DISM+SFC (долго).")
+            warn = ("\n\nВНИМАНИЕ: «Сеть» сбрасывает Winsock/IP, «Файловая система» планирует chkdsk при "
+                    "загрузке, HAGS/питание требуют перезагрузки; «Системные файлы» — DISM+SFC (долго).")
             if not messagebox.askyesno("Подтверждение", "Будут выполнены:\n\n" +
                                        "\n".join(f"• {t}" for _, t, _ in selected) + warn + "\n\nПродолжить?"):
                 return
@@ -1046,16 +1480,20 @@ def run_gui():
             threading.Thread(target=self._fix_worker, args=(selected,), daemon=True).start()
 
         def _fix_worker(self, selected):
+            n = len(selected)
             try:
-                for key, title, fn in selected:
+                for i, (key, title, fn) in enumerate(selected, start=1):
                     if self.cancel_event.is_set():
-                        self._log("Исправления отменены (текущая команда может доработать в фоне).")
+                        self._log("Исправления отменены пользователем.")
                         break
+                    self._ui("bar", f"[{i}/{n}] Исправление: {title}")
+                    self._ui("progress", key, 0, "исправление...")
                     self._log(f"Исправление: {title}...")
                     try:
-                        result = fn()
+                        result = fn(progress=self._progress_cb(key), cancel=self.cancel_event)
                     except Exception as e:
                         result = f"Ошибка: {e}"
+                    self._ui("progress", key, 100, "")
                     self._log(f"  → {result}")
             finally:
                 self._ui("busy", False)
