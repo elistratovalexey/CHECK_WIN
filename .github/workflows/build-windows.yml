@@ -53,11 +53,8 @@ jobs:
 
       - name: Build EXE with PyInstaller
         shell: pwsh
-        run: |
-          pyinstaller --onefile --console --uac-admin `
-            --name Win11Fix `
-            --version-file version_info.txt `
-            diagnostic.py
+        run: pyinstaller --onefile --windowed --uac-admin --name Win11Fix --version-file version_info.txt diagnostic.py
+
 
       # ---------- ПОДПИСЬ (самоподписанный сертификат) ----------
       - name: Decode and Import Certificate
