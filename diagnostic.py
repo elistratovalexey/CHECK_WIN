@@ -45,7 +45,7 @@ try:
 except ImportError:
     psutil = None
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 IS_WIN = os.name == "nt"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -1194,6 +1194,482 @@ class StallMonitor:
                 self.log(f"[МОНИТОР] ПОДВИСАНИЕ {stall:.2f} с в {ts} | "
                          f"ЦП {snap.get('cpu', -1):.0f}%, ОЗУ {snap.get('ram', -1):.0f}%, "
                          f"диск {snap.get('disk', -1)}% | окно: {snap.get('fg', '')} | {snap.get('top', '')}")
+# =====================================================================
+# НОВОЕ В 1.3.0: вирусы, установленные программы, реестр, hosts,
+#               задачи планировщика, точки восстановления
+# =====================================================================
+
+# --- 1) Антивирусная проверка: Defender (угрозы, сигнатуры, исключения) + сторонние АВ ---
+
+_SUSP_EXCL_RE = re.compile(
+    r"(?i)(^[a-z]:\\?$)|(\\temp(\\|$))|(\\appdata(\\|$))|(\\downloads(\\|$))|(^[a-z]:\\programdata\\?$)")
+_SUSP_EXTS = {"exe", "dll", "ps1", "bat", "cmd", "vbs", "js", "scr", "com", "pif", "tmp"}
+
+_VIRUS_PS = (
+    "$st=Get-MpComputerStatus -EA SilentlyContinue; $pref=Get-MpPreference -EA SilentlyContinue; "
+    "$thr=@(Get-MpThreat -EA SilentlyContinue | Select-Object ThreatName,SeverityID,IsActive); "
+    "$det=@(Get-MpThreatDetection -EA SilentlyContinue | Sort-Object InitialDetectionTime -Descending | "
+    "Select-Object -First 5 @{n='T';e={if($_.InitialDetectionTime){$_.InitialDetectionTime.ToString('yyyy-MM-dd HH:mm')}}},ProcessName,ThreatID); "
+    "$av=@(Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct -EA SilentlyContinue | "
+    "Select-Object -ExpandProperty displayName); "
+    "[pscustomobject]@{SigAge=$st.AntivirusSignatureAge; QuickAge=$st.QuickScanAge; "
+    "ExPaths=@($pref.ExclusionPath); ExProc=@($pref.ExclusionProcess); ExExt=@($pref.ExclusionExtension); "
+    "Threats=$thr; Detections=$det; AV=$av} | ConvertTo-Json -Compress -Depth 4")
+
+def check_virus(progress=None, cancel=None):
+    """Активные угрозы Defender, свежесть сигнатур/сканирований, подозрительные исключения
+    (любимый приём малвари — исключить Temp/диск из проверки), конфликт нескольких АВ."""
+    _report(progress, 15, "Defender: угрозы и сигнатуры")
+    data = ps_json(_VIRUS_PS, timeout=180)
+    _report(progress, 70, "анализ")
+    if not isinstance(data, dict):
+        return "unknown", "Нет данных Defender (сторонний антивирус или нет прав)"
+    av = [str(a) for a in as_list(data.get("AV")) if a]
+    threats = [t for t in as_list(data.get("Threats")) if isinstance(t, dict)]
+    active = [str(t.get("ThreatName") or "?") for t in threats if t.get("IsActive")]
+    dets = [d for d in as_list(data.get("Detections")) if isinstance(d, dict)]
+    ex_paths = [str(x) for x in as_list(data.get("ExPaths")) if x]
+    ex_proc = [str(x) for x in as_list(data.get("ExProc")) if x]
+    ex_ext = [str(x) for x in as_list(data.get("ExExt")) if x]
+    susp = [x for x in ex_paths if _SUSP_EXCL_RE.search(x)]
+    susp += ["." + x.lstrip(".") for x in ex_ext if x.lower().lstrip(".") in _SUSP_EXTS]
+    for t in threats:
+        logger.info("virus threat: %s active=%s sev=%s", t.get("ThreatName"), t.get("IsActive"), t.get("SeverityID"))
+    for d in dets:
+        logger.info("virus detection: %s %s", d.get("T"), d.get("ProcessName"))
+    for x in susp:
+        logger.info("virus suspicious exclusion: %s", x)
+    sig, quick = data.get("SigAge"), data.get("QuickAge")
+    has_defender = sig is not None or quick is not None or threats or dets
+    _report(progress, 100)
+    if active:
+        return "error", f"АКТИВНЫЕ угрозы: {', '.join(active[:3])} — лечите немедленно (исправление)"
+    if susp:
+        return "error", f"Подозрительные исключения Defender: {len(susp)} (приём малвари) — см. лог"
+    if not has_defender:
+        if av:
+            return "ok", f"Сторонний антивирус: {', '.join(av[:2])} — журналы смотрите в нём"
+        return "unknown", "Антивирус не обнаружен"
+    notes, status = [], "ok"
+    if isinstance(sig, (int, float)):
+        if sig >= 7:
+            status = "error"; notes.append(f"сигнатуры устарели на {sig:.0f} дн.")
+        elif sig >= 3:
+            status = "warn"; notes.append(f"сигнатуры {sig:.0f} дн. не обновлялись")
+    if isinstance(quick, (int, float)) and quick >= 14:
+        status = "warn" if status == "ok" else status
+        notes.append(f"быстрое сканирование не выполнялось {quick:.0f} дн.")
+    if dets:
+        status = "warn" if status == "ok" else status
+        notes.append(f"недавние обнаружения: {len(dets)} (проверьте карантин)")
+    if ex_proc:
+        status = "warn" if status == "ok" else status
+        notes.append(f"исключены процессы: {len(ex_proc)}")
+    if len(av) > 1:
+        status = "warn" if status == "ok" else status
+        notes.append(f"{len(av)} антивируса одновременно — конфликты и фризы")
+    base_txt = f"сигнатуры {sig if sig is not None else '?'} дн., скан {quick if quick is not None else '?'} дн. назад"
+    return status, (base_txt + "; " + "; ".join(notes)) if notes else (base_txt + " — угроз нет")
+
+def _defender_quick_scan(progress, cancel, pct_from=12.0, pct_to=90.0, timeout=2400):
+    """Start-MpScan не даёт процентов — показываем честный индикатор по времени (с подписью)."""
+    args = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+            "-Command", "Start-MpScan -ScanType QuickScan"]
+    try:
+        p = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             creationflags=CREATE_NO_WINDOW if IS_WIN else 0)
+    except Exception as e:
+        return f"[!] Не удалось запустить сканирование: {e}"
+    t0 = time.monotonic()
+    while p.poll() is None:
+        if cancel is not None and cancel.is_set():
+            try:
+                p.kill()
+            except Exception:
+                pass
+            return "Сканирование отменено пользователем."
+        el = time.monotonic() - t0
+        if el > timeout:
+            try:
+                p.kill()
+            except Exception:
+                pass
+            return "Сканирование превысило таймаут и было остановлено."
+        _report(progress, min(pct_to, pct_from + el / 12.0), f"быстрое сканирование, {int(el)} с")
+        time.sleep(2)
+    return None
+
+def fix_virus(progress=None, cancel=None):
+    """Снять подозрительные исключения → обновить сигнатуры → быстрое сканирование → отчёт."""
+    msgs = []
+    _report(progress, 2, "подозрительные исключения")
+    pref = ps_json("$p=Get-MpPreference -EA SilentlyContinue; "
+                   "[pscustomobject]@{ExPaths=@($p.ExclusionPath); ExExt=@($p.ExclusionExtension)} "
+                   "| ConvertTo-Json -Compress -Depth 3")
+    removed = 0
+    if isinstance(pref, dict):
+        for x in as_list(pref.get("ExPaths")):
+            x = str(x)
+            if _SUSP_EXCL_RE.search(x):
+                run_ps("Remove-MpPreference -ExclusionPath '" + x.replace("'", "''") + "' -EA SilentlyContinue", timeout=60)
+                removed += 1
+                logger.info("virus fix: снято исключение %s", x)
+        for x in as_list(pref.get("ExExt")):
+            x = str(x)
+            if x.lower().lstrip(".") in _SUSP_EXTS:
+                run_ps("Remove-MpPreference -ExclusionExtension '" + x.replace("'", "''") + "' -EA SilentlyContinue", timeout=60)
+                removed += 1
+    if removed:
+        msgs.append(f"Снято подозрительных исключений: {removed}.")
+    _report(progress, 8, "обновление сигнатур")
+    run_ps("Update-MpSignature -EA SilentlyContinue", timeout=900)
+    _report(progress, 12, "быстрое сканирование Defender")
+    err = _defender_quick_scan(progress, cancel)
+    if err:
+        return (" ".join(msgs) + " " + err).strip()
+    _report(progress, 94, "результаты сканирования")
+    thr = ps_json("@(Get-MpThreat -EA SilentlyContinue | Where-Object IsActive | "
+                  "Select-Object -ExpandProperty ThreatName) | ConvertTo-Json -Compress")
+    active = [str(t) for t in as_list(thr)]
+    _report(progress, 100)
+    if active:
+        msgs.append("ОБНАРУЖЕНЫ активные угрозы: " + ", ".join(active[:5]) +
+                    " — откройте «Безопасность Windows → Защита от вирусов → Журнал защиты» и обезвредьте.")
+    else:
+        msgs.append("Сканирование завершено: активных угроз нет.")
+    return " ".join(msgs)
+
+# --- 2) Установленные программы: PUP/адварь, без издателя, недавние установки (связь с фризами) ---
+
+_APPS_PS = (
+    "$keys='HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',"
+    "'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',"
+    "'HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'; "
+    "$apps=@(Get-ItemProperty $keys -EA SilentlyContinue | Where-Object DisplayName | "
+    "Select-Object DisplayName,DisplayVersion,Publisher,InstallDate,SystemComponent,UninstallString); "
+    "ConvertTo-Json -InputObject $apps -Compress -Depth 3")
+
+_PUP_RE = re.compile(r"(?i)\b(conduit|babylon|ask toolbar|search ?guard|browser ?manager|driverpack|"
+                     r"cryptotab|mediaget|globalupdate|crossrider|installcore|softonic|opencandy|amonetize)\b")
+
+def check_installed(progress=None, cancel=None):
+    _report(progress, 15, "список программ (Uninstall)")
+    apps = ps_json(_APPS_PS, timeout=180)
+    _report(progress, 70, "анализ")
+    if apps is None:
+        return "unknown", "Не удалось прочитать список программ"
+    seen, items = set(), []
+    for a in as_list(apps):
+        if not isinstance(a, dict):
+            continue
+        if str(a.get("SystemComponent") or "") in ("1", "True"):
+            continue
+        name = str(a.get("DisplayName") or "").strip()
+        if not name:
+            continue
+        key = (name.lower(), str(a.get("DisplayVersion") or ""))
+        if key in seen:
+            continue
+        seen.add(key)
+        items.append(a)
+    no_pub = [a for a in items if not str(a.get("Publisher") or "").strip()
+              and str(a.get("UninstallString") or "").strip()]
+    pup = [a for a in items if _PUP_RE.search(str(a.get("DisplayName") or ""))]
+    cutoff = datetime.fromtimestamp(time.time() - 7 * 86400).strftime("%Y%m%d")
+    recent = [a for a in items if len(str(a.get("InstallDate") or "")) == 8
+              and str(a.get("InstallDate")).isdigit() and str(a.get("InstallDate")) >= cutoff]
+    for a in pup:
+        logger.info("installed PUP?: %s %s", a.get("DisplayName"), a.get("Publisher"))
+    for a in no_pub[:30]:
+        logger.info("installed no publisher: %s", a.get("DisplayName"))
+    for a in recent:
+        logger.info("installed recently (%s): %s", a.get("InstallDate"), a.get("DisplayName"))
+    _report(progress, 100)
+    status = "ok"
+    if pup:
+        status = "warn"
+    elif len(no_pub) >= 5:
+        status = "warn"
+    text = (f"{len(items)} программ; без издателя: {len(no_pub)}; похоже на PUP: {len(pup)}; "
+            f"новых за 7 дн.: {len(recent)}")
+    if recent:
+        text += " (если фризы начались недавно — подозревайте новые программы, см. лог)"
+    return status, text
+
+# --- 3) Реестр: автозагрузка-малварь, подмена Winlogon, IFEO-хайджеки, политики-блокировки ---
+
+_REG_PS = (
+    "$wl=Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon' -EA SilentlyContinue; "
+    "$ifeo=@(Get-ChildItem 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options' -EA SilentlyContinue | "
+    "ForEach-Object { $d=(Get-ItemProperty $_.PSPath -Name Debugger -EA SilentlyContinue).Debugger; "
+    "if ($d) { [pscustomobject]@{Exe=$_.PSChildName; Dbg=[string]$d} } }); "
+    "$pol=@(); foreach ($k in 'HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System',"
+    "'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System') { "
+    "$p=Get-ItemProperty $k -EA SilentlyContinue; if ($p) { foreach ($n in 'DisableTaskMgr','DisableRegistryTools','DisableCMD') { "
+    "if ($p.$n) { $pol += [pscustomobject]@{Key=$k; Name=$n} } } } }; "
+    "$ai=(Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Windows' -Name AppInit_DLLs -EA SilentlyContinue).AppInit_DLLs; "
+    "$run=@(); foreach ($k in 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run',"
+    "'HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run',"
+    "'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run') { "
+    "$p=Get-ItemProperty $k -EA SilentlyContinue; if ($p) { $p.PSObject.Properties | "
+    "Where-Object { $_.Name -notmatch '^PS' } | ForEach-Object { "
+    "$run += [pscustomobject]@{Name=$_.Name; Cmd=[string]$_.Value} } } }; "
+    "[pscustomobject]@{Shell=[string]$wl.Shell; Userinit=[string]$wl.Userinit; IFEO=$ifeo; "
+    "Policies=$pol; AppInit=[string]$ai; Run=$run} | ConvertTo-Json -Compress -Depth 4")
+
+_SUSP_RUN_RE = re.compile(
+    r"(?i)(powershell[^ ]*\s+.*(-enc\b|-encodedcommand|-windowstyle\s+hidden|-w\s+hidden))|"
+    r"(mshta\s+(http|vbscript|javascript))|(regsvr32.*/i:http)|(rundll32.*javascript)|"
+    r"((wscript|cscript).*\.(vbs|js|vbe|jse))|(\\windows\\temp\\)|(\\appdata\\local\\temp\\)|(\\appdata\\roaming\\[^\\]*\.exe)")
+
+_IFEO_SYSTEM = {"taskmgr.exe", "regedit.exe", "cmd.exe", "powershell.exe", "explorer.exe",
+                "msconfig.exe", "mmc.exe", "services.exe", "procexp.exe", "procexp64.exe", "autoruns.exe"}
+
+def _run_cmd_path(cmd):
+    """Извлекает путь к исполняемому файлу из команды автозагрузки (консервативно)."""
+    cmd = str(cmd or "").strip()
+    if not cmd:
+        return None
+    if cmd.startswith('"'):
+        end = cmd.find('"', 1)
+        return cmd[1:end] if end > 1 else None
+    if re.match(r"(?i)^(rundll32|regsvr32|mshta|wscript|cscript|powershell|cmd)", cmd):
+        return None
+    m = re.match(r"^([A-Za-z]:\\[^ ]+\.(exe|dll|bat|cmd|vbs|js|scr))(\s|$)", cmd, re.IGNORECASE)
+    return m.group(1) if m else None
+
+def check_registry(progress=None, cancel=None):
+    _report(progress, 15, "Winlogon / IFEO / политики")
+    data = ps_json(_REG_PS, timeout=180)
+    _report(progress, 65, "автозагрузка Run")
+    if not isinstance(data, dict):
+        return "unknown", "Не удалось прочитать реестр (нужны права администратора?)"
+    errs, warns = [], []
+    shell = str(data.get("Shell") or "").strip()
+    if shell and shell.lower() != "explorer.exe":
+        errs.append(f"Winlogon Shell подменён: {shell[:60]}")
+    userinit = str(data.get("Userinit") or "").strip().rstrip(",").lower()
+    sr = os.environ.get("SystemRoot", r"C:\Windows").lower()
+    if userinit and userinit not in (sr + "\\system32\\userinit.exe", "c:\\windows\\system32\\userinit.exe"):
+        errs.append(f"Winlogon Userinit подменён: {userinit[:60]}")
+    for x in as_list(data.get("IFEO")):
+        if not isinstance(x, dict):
+            continue
+        exe = str(x.get("Exe") or "").lower()
+        logger.info("registry IFEO debugger: %s -> %s", exe, x.get("Dbg"))
+        if exe in _IFEO_SYSTEM:
+            errs.append(f"IFEO-хайджек {exe}")
+        else:
+            warns.append(f"IFEO Debugger: {exe}")
+    pol = [p for p in as_list(data.get("Policies")) if isinstance(p, dict)]
+    if pol:
+        errs.append("политики блокируют системные инструменты: " + ", ".join(str(p.get("Name")) for p in pol))
+    ai = str(data.get("AppInit") or "").strip()
+    if ai:
+        warns.append(f"AppInit_DLLs не пуст: {ai[:60]}")
+    susp_run, orphan_run = [], []
+    for r in as_list(data.get("Run")):
+        if not isinstance(r, dict):
+            continue
+        cmd = str(r.get("Cmd") or "")
+        if _SUSP_RUN_RE.search(cmd):
+            susp_run.append(str(r.get("Name")))
+            logger.info("registry suspicious Run: %s -> %s", r.get("Name"), cmd[:160])
+            continue
+        path = _run_cmd_path(cmd)
+        if path:
+            expanded = os.path.expandvars(path)
+            is_win_abs = bool(re.match(r"^[A-Za-z]:[\\/]", expanded)) or expanded.startswith("\\\\")
+            if is_win_abs and not os.path.exists(expanded):
+                orphan_run.append(str(r.get("Name")))
+                logger.info("registry orphan Run: %s -> %s", r.get("Name"), path)
+    if susp_run:
+        errs.append(f"подозрительная автозагрузка: {len(susp_run)} (см. лог)")
+    if orphan_run:
+        warns.append(f"битые записи автозагрузки: {len(orphan_run)}")
+    _report(progress, 100)
+    if errs:
+        return "error", "; ".join(errs)
+    if warns:
+        return "warn", "; ".join(warns)
+    return "ok", "Ключевые ветви реестра в порядке"
+
+_FIX_REG_PS = (
+    "$done=@(); "
+    "foreach ($k in 'HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System',"
+    "'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System') { "
+    "foreach ($n in 'DisableTaskMgr','DisableRegistryTools','DisableCMD') { "
+    "if ((Get-ItemProperty $k -Name $n -EA SilentlyContinue).$n) { "
+    "Remove-ItemProperty $k -Name $n -EA SilentlyContinue; $done += \"policy:$n\" } } }; "
+    "$wl='HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon'; "
+    "$shell=(Get-ItemProperty $wl -Name Shell -EA SilentlyContinue).Shell; "
+    "if ($shell -and $shell -ne 'explorer.exe') { Set-ItemProperty $wl -Name Shell -Value 'explorer.exe'; $done += 'shell' }; "
+    "$ui=(Get-ItemProperty $wl -Name Userinit -EA SilentlyContinue).Userinit; "
+    "$def=\"$env:SystemRoot\\system32\\userinit.exe,\"; "
+    "if ($ui -and $ui -ne $def) { Set-ItemProperty $wl -Name Userinit -Value $def; $done += 'userinit' }; "
+    "ConvertTo-Json -InputObject @($done) -Compress")
+
+def fix_registry(progress=None, cancel=None):
+    """Снимает политики-блокировки (диспетчер задач/regedit/cmd), возвращает Shell/Userinit.
+    IFEO/AppInit/подозрительный Run — только отчёт (удалять вслепую опасно)."""
+    _report(progress, 30, "снятие блокировок и восстановление Winlogon")
+    done = ps_json(_FIX_REG_PS, timeout=120)
+    _report(progress, 100)
+    actions = [str(x) for x in as_list(done)]
+    if not actions:
+        return "Исправимых нарушений не найдено (IFEO/Run/AppInit — см. лог, чистите вручную)."
+    human = []
+    for a in actions:
+        if a.startswith("policy:"):
+            human.append("снята блокировка " + a.split(":", 1)[1])
+        elif a == "shell":
+            human.append("Winlogon Shell возвращён explorer.exe")
+        elif a == "userinit":
+            human.append("Userinit восстановлен")
+    return "Выполнено: " + "; ".join(human) + ". Рекомендуется перезагрузка и повторная проверка."
+
+# --- 4) Файл hosts: блокировка обновлений АВ, фишинговые редиректы, раздутый hosts (фризы DNS) ---
+
+_LOOPBACK = {"127.0.0.1", "0.0.0.0", "::1", "::0"}
+_SEC_DOMAINS = ("windowsupdate", "update.microsoft", "download.microsoft", "defender", "mp.microsoft",
+                "kaspersky", "drweb", "eset", "avast", "avg.com", "mcafee", "norton", "symantec",
+                "bitdefender", "malwarebytes", "virustotal")
+_POPULAR_DOMAINS = ("google.", "youtube.", "facebook.", "instagram.", "vk.com", "ok.ru", "sberbank",
+                    "gosuslugi", "yandex.", "mail.ru", "apple.com", "paypal.", "binance.", "coinbase")
+
+def _hosts_path():
+    return os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "drivers", "etc", "hosts")
+
+def check_hosts(progress=None, cancel=None):
+    _report(progress, 30, "чтение hosts")
+    path = _hosts_path()
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            content = f.read()
+    except OSError:
+        return "ok", "Файл hosts отсутствует (это нормально)"
+    entries = []
+    for line in content.splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) >= 2:
+            entries.append((parts[0].lower(), [h.lower() for h in parts[1:]]))
+    _report(progress, 70, "анализ записей")
+    sec_hits, redir_hits = [], []
+    for ip, names in entries:
+        for n in names:
+            if any(d in n for d in _SEC_DOMAINS):
+                sec_hits.append(f"{ip} {n}")
+            elif ip not in _LOOPBACK and any(n == d or d in n for d in _POPULAR_DOMAINS):
+                redir_hits.append(f"{ip} {n}")
+    for h in sec_hits + redir_hits:
+        logger.info("hosts suspicious: %s", h)
+    _report(progress, 100)
+    if sec_hits:
+        return "error", f"hosts блокирует/подменяет домены обновлений и антивирусов: {len(sec_hits)} (исправление)"
+    if redir_hits:
+        return "error", f"hosts перенаправляет популярные сайты: {len(redir_hits)} (фишинг? исправление)"
+    if len(content) > 100_000 or len(entries) > 2000:
+        return "warn", f"hosts раздут: {len(entries)} записей — возможны сетевые подвисания (исправление сбросит)"
+    if entries:
+        return "ok", f"{len(entries)} записей, подозрительных нет"
+    return "ok", "hosts чистый"
+
+_HOSTS_DEFAULT = ("# Copyright (c) 1993-2009 Microsoft Corp.\n"
+                  "# This is a sample HOSTS file used by Microsoft TCP/IP for Windows.\n"
+                  "# localhost name resolution is handled within DNS itself.\n"
+                  "127.0.0.1       localhost\n"
+                  "::1             localhost\n")
+
+def fix_hosts(progress=None, cancel=None):
+    """Резервная копия hosts → сброс к стандартному. Откат: вернуть .bak вручную."""
+    _report(progress, 30, "резервная копия")
+    path = _hosts_path()
+    try:
+        with open(path, "rb") as f:
+            old = f.read()
+    except OSError:
+        return "Файл hosts отсутствует — сброс не требуется."
+    bak = path + ".checkwin-" + datetime.now().strftime("%Y%m%d-%H%M%S") + ".bak"
+    try:
+        with open(bak, "wb") as f:
+            f.write(old)
+        _report(progress, 70, "сброс hosts")
+        with open(path, "w", encoding="ascii", errors="replace") as f:
+            f.write(_HOSTS_DEFAULT)
+    except OSError as e:
+        return f"Не удалось изменить hosts (нужны права администратора): {e}"
+    _report(progress, 100)
+    return f"hosts сброшен к стандартному. Резервная копия: {os.path.basename(bak)} (рядом с hosts)."
+
+# --- 5) Планировщик задач: персистентность малвари вне ветки Microsoft ---
+
+_TASKS_PS = (
+    "$t=@(Get-ScheduledTask -EA SilentlyContinue | Where-Object { $_.TaskPath -notlike '\\Microsoft\\*' }); "
+    "$out=foreach ($x in $t) { $a=($x.Actions | Select-Object -First 1); "
+    "[pscustomobject]@{Name=$x.TaskName; Path=$x.TaskPath; State=$x.State.ToString(); "
+    "Exe=[string]$a.Execute; Args=[string]$a.Arguments} }; "
+    "ConvertTo-Json -InputObject @($out) -Compress -Depth 3")
+
+def check_tasks(progress=None, cancel=None):
+    _report(progress, 20, "задачи планировщика (не Microsoft)")
+    tasks = ps_json(_TASKS_PS, timeout=240)
+    _report(progress, 75, "анализ действий")
+    if tasks is None:
+        return "unknown", "Не удалось прочитать планировщик (нужны права администратора?)"
+    items = [t for t in as_list(tasks) if isinstance(t, dict)]
+    susp = []
+    for t in items:
+        cmd = (str(t.get("Exe") or "") + " " + str(t.get("Args") or "")).strip()
+        if cmd and _SUSP_RUN_RE.search(cmd):
+            susp.append(str(t.get("Path")) + str(t.get("Name")))
+            logger.info("tasks suspicious: %s%s -> %s", t.get("Path"), t.get("Name"), cmd[:160])
+    _report(progress, 100)
+    if susp:
+        return "error", f"Подозрительные задачи: {len(susp)} (см. лог; удалите через taskschd.msc после проверки)"
+    return "ok", f"{len(items)} сторонних задач, подозрительных нет"
+
+# --- 6) Точки восстановления: страховка ПЕРЕД любыми исправлениями ---
+
+_RESTORE_PS = (
+    "$pts=@(Get-ComputerRestorePoint -EA SilentlyContinue | Select-Object SequenceNumber,Description,CreationTime); "
+    "$cfg=Get-CimInstance -Namespace root/default -ClassName SystemRestoreConfig -EA SilentlyContinue; "
+    "[pscustomobject]@{Points=$pts; Interval=$cfg.RPSessionInterval} | ConvertTo-Json -Compress -Depth 3")
+
+def check_restore(progress=None, cancel=None):
+    _report(progress, 30, "защита системы и точки")
+    data = ps_json(_RESTORE_PS, timeout=120)
+    _report(progress, 100)
+    if not isinstance(data, dict):
+        return "unknown", "Нет данных (нужны права администратора?)"
+    if data.get("Interval") == 0:
+        return "warn", "Защита системы ОТКЛЮЧЕНА — перед исправлениями нет отката (исправление включит)"
+    pts = [p for p in as_list(data.get("Points")) if isinstance(p, dict)]
+    if not pts:
+        return "warn", "Точек восстановления нет — создайте перед исправлениями (исправление)"
+    dates = [str(p.get("CreationTime") or "")[:8] for p in pts]
+    dates = [d for d in dates if len(d) == 8 and d.isdigit()]
+    if not dates:
+        return "ok", f"{len(pts)} точек восстановления"
+    last = max(dates)
+    age = (datetime.now() - datetime.strptime(last, "%Y%m%d")).days
+    if age >= 14:
+        return "warn", f"Последняя точка {last[:4]}-{last[4:6]}-{last[6:]} ({age} дн. назад) — обновите"
+    return "ok", f"Последняя точка {last[:4]}-{last[4:6]}-{last[6:]}, всего {len(pts)}"
+
+def fix_restore(progress=None, cancel=None):
+    _report(progress, 30, "включение защиты системы")
+    out = run_ps("try { Enable-ComputerRestore -Drive \"$env:SystemDrive\\\" -EA Stop; "
+                 "Checkpoint-Computer -Description 'CHECK_WIN before fixes' -RestorePointType MODIFY_SETTINGS -EA Stop; "
+                 "'CREATED' } catch { 'ERR: ' + $_.Exception.Message }", timeout=600)
+    _report(progress, 100)
+    if "CREATED" in out:
+        return "Точка восстановления «CHECK_WIN before fixes» создана. Теперь можно применять исправления."
+    logger.info("restore fix: %s", out.strip()[:300])
+    return ("Не удалось создать точку (возможно, точка уже создавалась за последние 24 ч, "
+            "или служба защищена политикой). Подробности в логе.")
 
 # ---------- РЕЕСТР ПРОВЕРОК ----------
 
@@ -1210,11 +1686,17 @@ CHECKS = [
     ("gpu",         "Планирование GPU (HAGS)",            check_gpu,          fix_gpu),
     ("sysmain",     "SysMain / Superfetch (HDD)",         check_sysmain,      fix_sysmain),
     ("startup",     "Автозагрузка",                       check_startup,      None),
+    ("installed",   "Установленные программы",            check_installed,    None),
+    ("registry",    "Реестр: малварь и блокировки",       check_registry,     fix_registry),
+    ("hosts",       "Файл hosts",                         check_hosts,        fix_hosts),
+    ("tasks",       "Задачи планировщика",                check_tasks,        None),
+    ("virus",       "Вирусы: Defender и угрозы",          check_virus,        fix_virus),
     ("power",       "Питание: быстрый запуск, USB, PCIe", check_power,        fix_power),
     ("wu",          "Служба Windows Update",              check_windows_update, fix_windows_update),
     ("defender",    "Защита Microsoft Defender",          check_defender,     fix_defender),
     ("network",     "Сеть и интернет",                    check_network,      fix_network),
     ("temp",        "Временные файлы",                    check_temp_files,   fix_temp_files),
+    ("restore",     "Точки восстановления",               check_restore,      fix_restore),
     ("sysfiles",    "Целостность системных файлов",       check_system_files, fix_system_files),
 ]
 
@@ -1273,7 +1755,7 @@ def run_gui():
         def __init__(self):
             super().__init__()
             self.title(f"CHECK_WIN — Диагностика Windows 11 и поиск причин подвисаний (v{APP_VERSION})")
-            self.geometry("1150x930")
+            self.geometry("1150x980")
             self.minsize(1020, 780)
             self.ui_queue = queue.Queue()
             self.cancel_event = threading.Event()
@@ -1362,8 +1844,21 @@ def run_gui():
             ttk.Label(mon, text="Оставьте работать до следующего подвисания; затем «Проверить выбранные» "
                                 "и сверьте отметки со журналом событий.", foreground="#616161").pack(side="left", padx=12)
 
-            table = ttk.Frame(self, padding=(8, 0))
-            table.pack(fill="x")
+            table_wrap = ttk.Frame(self, padding=(8, 0))
+            table_wrap.pack(fill="both", expand=True)
+            canvas = tk.Canvas(table_wrap, highlightthickness=0, height=420)
+            vsb = ttk.Scrollbar(table_wrap, orient="vertical", command=canvas.yview)
+            canvas.configure(yscrollcommand=vsb.set)
+            vsb.pack(side="right", fill="y")
+            canvas.pack(side="left", fill="both", expand=True)
+            table = ttk.Frame(canvas)
+            _tid = canvas.create_window((0, 0), window=table, anchor="nw")
+            table.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+            canvas.bind("<Configure>", lambda e: canvas.itemconfigure(_tid, width=e.width))
+            def _wheel(e):
+                canvas.yview_scroll(int(-1 * (e.delta / 120)), "units")
+            canvas.bind("<Enter>", lambda e: canvas.bind_all("<MouseWheel>", _wheel))
+            canvas.bind("<Leave>", lambda e: canvas.unbind_all("<MouseWheel>"))
             table.columnconfigure(1, weight=1)
             hf = ("Segoe UI", 9, "bold")
             ttk.Label(table, text="✓", font=hf).grid(row=0, column=0, sticky="w", padx=(0, 6))
@@ -1470,7 +1965,9 @@ def run_gui():
                                     "У отмеченных пунктов нет автоисправления (колонка «Испр.» = «да»).")
                 return
             warn = ("\n\nВНИМАНИЕ: «Сеть» сбрасывает Winsock/IP, «Файловая система» планирует chkdsk при "
-                    "загрузке, HAGS/питание требуют перезагрузки; «Системные файлы» — DISM+SFC (долго).")
+                    "загрузке, HAGS/питание требуют перезагрузки; «Системные файлы» — DISM+SFC (долго); "
+                    "«Вирусы» — быстрое сканирование Defender (5–15 мин); «Реестр» снимает блокировки "
+                    "и восстанавливает Winlogon. Сначала создайте точку восстановления!")
             if not messagebox.askyesno("Подтверждение", "Будут выполнены:\n\n" +
                                        "\n".join(f"• {t}" for _, t, _ in selected) + warn + "\n\nПродолжить?"):
                 return
