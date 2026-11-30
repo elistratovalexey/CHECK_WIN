@@ -12,15 +12,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Determine Version from Git Tag
+      - name: Determine Version (tag > APP_VERSION)
         id: version
         shell: pwsh
         run: |
           if ("${{ github.ref_type }}" -eq "tag") {
             $version = "${{ github.ref_name }}".TrimStart("v")
           } else {
-            $version = "1.0.0"
+            $version = (python get_version.py).Trim()
           }
+          if (-not $version) { throw "Версия не определена" }
           echo "VERSION=$version" >> $env:GITHUB_OUTPUT
           Write-Host "Версия для сборки: $version"
 

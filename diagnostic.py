@@ -45,7 +45,7 @@ try:
 except ImportError:
     psutil = None
 
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 IS_WIN = os.name == "nt"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -1670,6 +1670,136 @@ def fix_restore(progress=None, cancel=None):
     logger.info("restore fix: %s", out.strip()[:300])
     return ("Не удалось создать точку (возможно, точка уже создавалась за последние 24 ч, "
             "или служба защищена политикой). Подробности в логе.")
+# =====================================================================
+# НОВОЕ В 1.4.0: вкладка «Ускорение» — обратимые твики производительности
+# =====================================================================
+
+_R_VFX  = r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects"
+_R_PERS = r"HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+_R_WM   = r"HKCU:\Control Panel\Desktop\WindowMetrics"
+_R_DESK = r"HKCU:\Control Panel\Desktop"
+_R_BG   = r"HKCU:\Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications"
+_R_GCS  = r"HKCU:\System\GameConfigStore"
+_R_GDVR = r"HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR"
+_R_DSH  = r"HKLM:\SOFTWARE\Policies\Microsoft\Dsh"
+_R_DO   = r"HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization"
+_HP_GUID  = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"   # Высокая производительность
+_BAL_GUID = "381b4222-f694-41f0-9685-ff5bb260df2e"   # Сбалансированная
+
+def _reg_get(path, name):
+    out = run_ps(f"(Get-ItemProperty '{path}' -Name '{name}' -EA SilentlyContinue).'{name}'", timeout=30)
+    return out.strip().splitlines()[-1].strip() if out.strip() else ""
+
+def _reg_set(path, name, value, kind="DWord"):
+    val = ("'" + str(value) + "'") if kind == "String" else str(int(value))
+    cmd = (f"if (-not (Test-Path '{path}')) {{ New-Item -Path '{path}' -Force | Out-Null }}; "
+           f"New-ItemProperty -Path '{path}' -Name '{name}' -Value {val} -PropertyType {kind} -Force | Out-Null; 'OK'")
+    return "OK" in run_ps(cmd, timeout=30)
+
+def _reg_del(path, name):
+    return "OK" in run_ps(f"Remove-ItemProperty -Path '{path}' -Name '{name}' -EA SilentlyContinue; 'OK'", timeout=30)
+
+def _active_plan():
+    out, _ = run_native(["powercfg", "/getactivescheme"], timeout=30)
+    m = re.search(r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})", out)
+    return m.group(1).lower() if m else ""
+
+def _set_plan(guid):
+    _, rc = run_native(["powercfg", "/setactive", guid], timeout=30)
+    if rc == 0:
+        return True
+    out, rc2 = run_native(["powercfg", "-duplicatescheme", guid], timeout=30)
+    m = re.search(r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})", out)
+    if rc2 == 0 and m:
+        _, rc3 = run_native(["powercfg", "/setactive", m.group(1)], timeout=30)
+        return rc3 == 0
+    return False
+
+def _menudelay_on():
+    v = _reg_get(_R_DESK, "MenuShowDelay")
+    try:
+        return int(v) <= 100
+    except (TypeError, ValueError):
+        return False
+
+TWEAKS = [
+    {"key": "visualfx", "title": "Визуальные эффекты → «Наилучшее быстродействие»",
+     "desc": "Отключает тени/анимации/сглаживание (VisualFXSetting=2). Заметно бодрее на слабых ПК и ВМ. Откат: 0 (выбор Windows).",
+     "detect": lambda: _reg_get(_R_VFX, "VisualFXSetting") == "2",
+     "apply":  lambda: _reg_set(_R_VFX, "VisualFXSetting", 2),
+     "revert": lambda: _reg_set(_R_VFX, "VisualFXSetting", 0), "reboot": False},
+    {"key": "transparency", "title": "Прозрачность окон → Выкл",
+     "desc": "EnableTransparency=0: эффекты акрила/мика грузят GPU. Откат: 1.",
+     "detect": lambda: _reg_get(_R_PERS, "EnableTransparency") == "0",
+     "apply":  lambda: _reg_set(_R_PERS, "EnableTransparency", 0),
+     "revert": lambda: _reg_set(_R_PERS, "EnableTransparency", 1), "reboot": False},
+    {"key": "animations", "title": "Анимация сворачивания/разворачивания → Выкл",
+     "desc": "MinAnimate=0: окна открываются мгновенно. Откат: 1.",
+     "detect": lambda: _reg_get(_R_WM, "MinAnimate") == "0",
+     "apply":  lambda: _reg_set(_R_WM, "MinAnimate", "0", "String"),
+     "revert": lambda: _reg_set(_R_WM, "MinAnimate", "1", "String"), "reboot": False},
+    {"key": "menudelay", "title": "Задержка меню → 50 мс",
+     "desc": "MenuShowDelay: по умолчанию 400 мс — меню «тормозят». Откат: 400.",
+     "detect": _menudelay_on,
+     "apply":  lambda: _reg_set(_R_DESK, "MenuShowDelay", "50", "String"),
+     "revert": lambda: _reg_set(_R_DESK, "MenuShowDelay", "400", "String"), "reboot": False},
+    {"key": "backgroundapps", "title": "Фоновые приложения UWP → Выкл",
+     "desc": "GlobalUserDisabled=1: магазины/почта/виджеты не едят ЦП в фоне. Откат: 0.",
+     "detect": lambda: _reg_get(_R_BG, "GlobalUserDisabled") == "1",
+     "apply":  lambda: _reg_set(_R_BG, "GlobalUserDisabled", 1),
+     "revert": lambda: _reg_set(_R_BG, "GlobalUserDisabled", 0), "reboot": False},
+    {"key": "gamedvr", "title": "Game DVR / запись игр → Выкл",
+     "desc": "GameDVR_Enabled=0 + AppCaptureEnabled=0: фоновая запись держит GPU-энкодер и даёт микрофризы в играх. Откат: 1.",
+     "detect": lambda: _reg_get(_R_GCS, "GameDVR_Enabled") == "0",
+     "apply":  lambda: _reg_set(_R_GCS, "GameDVR_Enabled", 0) and _reg_set(_R_GDVR, "AppCaptureEnabled", 0),
+     "revert": lambda: _reg_set(_R_GCS, "GameDVR_Enabled", 1) and _reg_set(_R_GDVR, "AppCaptureEnabled", 1),
+     "reboot": False},
+    {"key": "widgets", "title": "Виджеты Windows 11 → Выкл (политика)",
+     "desc": "AllowNewsAndInterests=0: виджеты постоянно висят в памяти и лезут в сеть. Нужен админ. Откат: удаление политики.",
+     "detect": lambda: _reg_get(_R_DSH, "AllowNewsAndInterests") == "0",
+     "apply":  lambda: _reg_set(_R_DSH, "AllowNewsAndInterests", 0),
+     "revert": lambda: _reg_del(_R_DSH, "AllowNewsAndInterests"), "reboot": False},
+    {"key": "deliveryopt", "title": "Раздача обновлений другим ПК (P2P) → Выкл",
+     "desc": "DODownloadMode=0: Optimization не отдаёт обновления в сеть и не грузит диск. Нужен админ. Откат: удаление политики.",
+     "detect": lambda: _reg_get(_R_DO, "DODownloadMode") == "0",
+     "apply":  lambda: _reg_set(_R_DO, "DODownloadMode", 0),
+     "revert": lambda: _reg_del(_R_DO, "DODownloadMode"), "reboot": False},
+    {"key": "powerplan", "title": "Схема питания → «Высокая производительность»",
+     "desc": "Убирает троттлинг ЦП. На ноутбуке растёт расход батареи. Откат: «Сбалансированная».",
+     "detect": lambda: _active_plan() == _HP_GUID,
+     "apply":  lambda: _set_plan(_HP_GUID),
+     "revert": lambda: _set_plan(_BAL_GUID), "reboot": False},
+]
+
+def tweaks_status(progress=None):
+    """[(key, True/False/None)] — применён ли твик сейчас."""
+    out = []
+    for i, t in enumerate(TWEAKS):
+        try:
+            on = bool(t["detect"]())
+        except Exception:
+            on = None
+        out.append((t["key"], on))
+        _report(progress, 100 * (i + 1) / len(TWEAKS), t["title"])
+    return out
+
+def apply_tweaks(keys, revert=False, progress=None, cancel=None):
+    """Применить/откатить выбранные твики. Возвращает [(key, ok)]."""
+    sel = [t for t in TWEAKS if t["key"] in set(keys)]
+    results = []
+    for i, t in enumerate(sel):
+        if cancel is not None and cancel.is_set():
+            break
+        _report(progress, 100 * i / max(1, len(sel)), ("Откат: " if revert else "") + t["title"])
+        try:
+            ok = bool((t["revert"] if revert else t["apply"])())
+        except Exception as e:
+            logger.info("tweak %s error: %s", t["key"], e)
+            ok = False
+        results.append((t["key"], ok))
+        logger.info("tweak %s %s -> %s", t["key"], "revert" if revert else "apply", ok)
+    _report(progress, 100)
+    return results
 
 # ---------- РЕЕСТР ПРОВЕРОК ----------
 
@@ -1747,34 +1877,79 @@ def run_cli(monitor_minutes=0.0, threshold=0.5):
 
 # ---------- GUI ----------
 
+# ---------- GUI v1.4: тёмная тема, вкладки «Диагностика / Ускорение / Монитор / Журнал» ----------
+
 def run_gui():
     import tkinter as tk
     from tkinter import ttk, messagebox, scrolledtext
 
+    BG, CARD, CARD2 = "#16181f", "#1f222c", "#262a36"
+    FG, MUT, ACC = "#e8eaf0", "#8b90a0", "#4f8cff"
+    OKC, WARNC, ERRC, SEL = "#3fb96f", "#e8a13c", "#e5534b", "#2d3345"
+    STATUS_COLOR = {"ok": OKC, "warn": WARNC, "error": ERRC, "unknown": MUT}
+
+    def pbar(pct):
+        n = int(round(pct / 20))
+        return "▰" * n + "▱" * (5 - n) + f" {pct:.0f}%"
+
     class App(tk.Tk):
         def __init__(self):
             super().__init__()
-            self.title(f"CHECK_WIN — Диагностика Windows 11 и поиск причин подвисаний (v{APP_VERSION})")
-            self.geometry("1150x980")
-            self.minsize(1020, 780)
+            self.title(f"CHECK_WIN v{APP_VERSION}")
+            self.geometry("1200x860")
+            self.minsize(1060, 720)
+            self.configure(bg=BG)
+            self._init_style()
             self.ui_queue = queue.Queue()
             self.cancel_event = threading.Event()
             self.monitor = None
-            self.check_vars, self.status_labels, self.result_labels = {}, {}, {}
-            self.progress_bars, self.progress_vars = {}, {}
             self._build_ui()
             self.after(100, self._poll)
             self.protocol("WM_DELETE_WINDOW", self._on_close)
+            threading.Thread(target=self._refresh_tweaks_worker, daemon=True).start()
             if not is_admin():
-                self._log("[!] Нет прав администратора — часть проверок будет недоступна.")
+                self._log("[!] Нет прав администратора — часть проверок и твиков недоступна.")
                 if messagebox.askyesno("Нужны права администратора",
-                                       "Перезапустить программу от имени администратора?\n"
-                                       "(без этого SMART, журнал событий и исправления недоступны)"):
+                                       "Перезапустить программу от имени администратора?"):
                     if relaunch_as_admin():
                         self.destroy()
                         return
-                    messagebox.showwarning("UAC", "Не удалось повысить права. Запустите вручную.")
 
+        def _init_style(self):
+            st = ttk.Style(self)
+            st.theme_use("clam")
+            st.configure(".", background=BG, foreground=FG, font=("Segoe UI", 10),
+                         borderwidth=0, focusthickness=0)
+            st.configure("TFrame", background=BG)
+            st.configure("Card.TFrame", background=CARD)
+            st.configure("TLabel", background=BG, foreground=FG)
+            st.configure("Mut.TLabel", background=BG, foreground=MUT)
+            st.configure("H1.TLabel", background=BG, foreground=FG, font=("Segoe UI Semibold", 16))
+            st.configure("Stat.TLabel", background=BG, foreground=ACC, font=("Segoe UI Semibold", 26))
+            st.configure("TButton", background=CARD2, foreground=FG, padding=(14, 8), relief="flat")
+            st.map("TButton", background=[("active", SEL), ("disabled", CARD)],
+                   foreground=[("disabled", MUT)])
+            st.configure("Accent.TButton", background=ACC, foreground="#ffffff")
+            st.map("Accent.TButton", background=[("active", "#6ba1ff"), ("disabled", CARD)],
+                   foreground=[("disabled", MUT)])
+            st.configure("TNotebook", background=BG, borderwidth=0, tabmargins=(8, 6, 8, 0))
+            st.configure("TNotebook.Tab", background=CARD, foreground=MUT, padding=(20, 10),
+                         font=("Segoe UI Semibold", 10))
+            st.map("TNotebook.Tab", background=[("selected", CARD2)], foreground=[("selected", FG)])
+            st.configure("Treeview", background=CARD, fieldbackground=CARD, foreground=FG,
+                         rowheight=28, borderwidth=0, font=("Segoe UI", 10))
+            st.configure("Treeview.Heading", background=CARD2, foreground=MUT,
+                         font=("Segoe UI Semibold", 9), relief="flat", padding=(6, 6))
+            st.map("Treeview", background=[("selected", SEL)], foreground=[("selected", FG)])
+            st.map("Treeview.Heading", background=[("active", SEL)])
+            st.configure("Horizontal.TProgressbar", troughcolor=CARD2, background=ACC,
+                         borderwidth=0, thickness=8)
+            st.configure("Vertical.TScrollbar", troughcolor=BG, background=CARD2,
+                         arrowcolor=MUT, borderwidth=0)
+            st.configure("TSpinbox", fieldbackground=CARD2, foreground=FG, insertcolor=FG,
+                         arrowcolor=MUT, borderwidth=0)
+
+        # ---------- поток-безопасный вывод ----------
         def _log(self, msg):
             logger.info(msg)
             self.ui_queue.put(("log", msg))
@@ -1785,124 +1960,245 @@ def run_gui():
         def _poll(self):
             try:
                 while True:
-                    item = self.ui_queue.get_nowait()
-                    kind = item[0]
-                    if kind == "log":
+                    it = self.ui_queue.get_nowait()
+                    k = it[0]
+                    if k == "log":
                         ts = datetime.now().strftime("%H:%M:%S")
                         self.log_widget.configure(state="normal")
-                        self.log_widget.insert("end", f"[{ts}] {item[1]}\n")
+                        self.log_widget.insert("end", f"[{ts}] {it[1]}\n")
                         self.log_widget.see("end")
                         self.log_widget.configure(state="disabled")
-                    elif kind == "status":
-                        _, key, status, text = item
-                        label, color = STATUS_LABELS.get(status, ("?", "#000"))
-                        self.status_labels[key].configure(text=label, foreground=color)
-                        self.result_labels[key].configure(text=text)
-                        self.progress_bars[key].configure(value=100 if status != "unknown" else 0)
-                        self.progress_vars[key].set("" if status != "unknown" else "?")
-                    elif kind == "progress":
-                        _, key, pct, note = item
-                        self.progress_bars[key].configure(value=pct)
-                        self.progress_vars[key].set(f"{pct:.0f}%")
-                        self.result_labels[key].configure(text=(f"{pct:.0f}% — {note}" if note else f"{pct:.0f}%"))
-                    elif kind == "bar":
-                        self.status_var.set(item[1])
-                    elif kind == "busy":
-                        self._set_busy(item[1])
+                    elif k == "status":
+                        _, key, status, text = it
+                        label = STATUS_LABELS.get(status, ("?",))[0]
+                        v = list(self.tv.item(key, "values"))
+                        v[3], v[5] = label, text
+                        v[4] = pbar(100) if status != "unknown" else "?"
+                        self.tv.item(key, values=v, tags=(status, self._stripe(key)))
+                    elif k == "progress":
+                        _, key, pct, note = it
+                        v = list(self.tv.item(key, "values"))
+                        v[4] = pbar(pct)
+                        v[5] = f"{pct:.0f}% — {note}" if note else f"{pct:.0f}%"
+                        self.tv.item(key, values=v)
+                    elif k == "tweak":
+                        _, key, on = it
+                        v = list(self.tw.item(key, "values"))
+                        v[2] = "включено" if on else ("выключено" if on is False else "?")
+                        self.tw.item(key, values=v, tags=("on" if on else "off",))
+                    elif k == "overall":
+                        self.overall.configure(value=it[1])
+                    elif k == "bar":
+                        self.status_var.set(it[1])
+                    elif k == "busy":
+                        state = "disabled" if it[1] else "normal"
+                        for b in (self.btn_check, self.btn_fix, self.btn_apply, self.btn_revert):
+                            b.configure(state=state)
+                        self.btn_cancel.configure(state="normal" if it[1] else "disabled")
             except queue.Empty:
                 pass
+            if self.monitor:
+                s = self.monitor.stats
+                self.m_count.configure(text=str(s["stalls"]))
+                self.m_max.configure(text=f"{s['max']:.2f} с")
+                self.m_total.configure(text=f"{s['total']:.1f} с")
             self.after(100, self._poll)
 
-        def _set_busy(self, busy):
-            state = "disabled" if busy else "normal"
-            self.btn_check.configure(state=state)
-            self.btn_fix.configure(state=state)
-            self.btn_cancel.configure(state="normal" if busy else "disabled")
+        def _stripe(self, key):
+            keys = [c[0] for c in CHECKS]
+            return "odd" if keys.index(key) % 2 else "even"
 
+        # ---------- построение интерфейса ----------
         def _build_ui(self):
-            top = ttk.Frame(self, padding=8)
-            top.pack(fill="x")
-            self.btn_check = ttk.Button(top, text="Проверить выбранные", command=self.run_all_checks)
-            self.btn_check.pack(side="left", padx=(0, 6))
-            self.btn_fix = ttk.Button(top, text="Исправить выбранное", command=self.run_fixes)
-            self.btn_fix.pack(side="left", padx=6)
-            self.btn_cancel = ttk.Button(top, text="Отмена", command=self.cancel_event.set, state="disabled")
-            self.btn_cancel.pack(side="left", padx=6)
-            ttk.Button(top, text="Выбрать все", command=lambda: self._select_all(True)).pack(side="left", padx=(16, 2))
-            ttk.Button(top, text="Снять все", command=lambda: self._select_all(False)).pack(side="left", padx=2)
-            ttk.Button(top, text="Открыть логи", command=self._open_logs).pack(side="left", padx=6)
-            ttk.Button(top, text="Выход", command=self._on_close).pack(side="right")
+            head = ttk.Frame(self, padding=(16, 12))
+            head.pack(fill="x")
+            ttk.Label(head, text="CHECK_WIN", style="H1.TLabel").pack(side="left")
+            ttk.Label(head, text=f"  v{APP_VERSION} · диагностика, лечение и ускорение Windows 11",
+                      style="Mut.TLabel").pack(side="left", padx=8)
+            adm = is_admin()
+            ttk.Label(head, text="● Администратор" if adm else "● Без прав администратора",
+                      foreground=OKC if adm else WARNC, background=BG).pack(side="right")
 
-            mon = ttk.LabelFrame(self, text="Монитор подвисаний (ловит фризы в реальном времени и пишет CSV)", padding=6)
-            mon.pack(fill="x", padx=8, pady=(0, 4))
-            self.btn_mon = ttk.Button(mon, text="Запустить монитор", command=self.toggle_monitor)
-            self.btn_mon.pack(side="left")
-            ttk.Label(mon, text="Порог, с:").pack(side="left", padx=(12, 4))
-            self.thresh_var = tk.StringVar(value="0.5")
-            ttk.Spinbox(mon, from_=0.2, to=5.0, increment=0.1, width=5,
-                        textvariable=self.thresh_var).pack(side="left")
-            ttk.Label(mon, text="Оставьте работать до следующего подвисания; затем «Проверить выбранные» "
-                                "и сверьте отметки со журналом событий.", foreground="#616161").pack(side="left", padx=12)
+            self.nb = ttk.Notebook(self)
+            self.nb.pack(fill="both", expand=True, padx=12, pady=(0, 8))
+            self._build_diag_tab()
+            self._build_tweaks_tab()
+            self._build_monitor_tab()
+            self._build_log_tab()
 
-            table_wrap = ttk.Frame(self, padding=(8, 0))
-            table_wrap.pack(fill="both", expand=True)
-            canvas = tk.Canvas(table_wrap, highlightthickness=0, height=420)
-            vsb = ttk.Scrollbar(table_wrap, orient="vertical", command=canvas.yview)
-            canvas.configure(yscrollcommand=vsb.set)
-            vsb.pack(side="right", fill="y")
-            canvas.pack(side="left", fill="both", expand=True)
-            table = ttk.Frame(canvas)
-            _tid = canvas.create_window((0, 0), window=table, anchor="nw")
-            table.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
-            canvas.bind("<Configure>", lambda e: canvas.itemconfigure(_tid, width=e.width))
-            def _wheel(e):
-                canvas.yview_scroll(int(-1 * (e.delta / 120)), "units")
-            canvas.bind("<Enter>", lambda e: canvas.bind_all("<MouseWheel>", _wheel))
-            canvas.bind("<Leave>", lambda e: canvas.unbind_all("<MouseWheel>"))
-            table.columnconfigure(1, weight=1)
-            hf = ("Segoe UI", 9, "bold")
-            ttk.Label(table, text="✓", font=hf).grid(row=0, column=0, sticky="w", padx=(0, 6))
-            ttk.Label(table, text="Проверка", font=hf).grid(row=0, column=1, sticky="w")
-            ttk.Label(table, text="Испр.", font=hf).grid(row=0, column=2, sticky="w", padx=6)
-            ttk.Label(table, text="Статус", font=hf).grid(row=0, column=3, sticky="w", padx=6)
-            ttk.Label(table, text="Прогресс", font=hf).grid(row=0, column=4, sticky="w", padx=6)
-            ttk.Label(table, text="Результат", font=hf).grid(row=0, column=5, sticky="w")
-            for i, (key, title, _c, fix) in enumerate(CHECKS, start=1):
-                var = tk.BooleanVar(value=True)   # галочка активна у КАЖДОГО пункта
-                self.check_vars[key] = var
-                ttk.Checkbutton(table, variable=var).grid(row=i, column=0, sticky="w", padx=(0, 6))
-                ttk.Label(table, text=title).grid(row=i, column=1, sticky="w")
-                ttk.Label(table, text="да" if fix else "—", foreground="#2e7d32" if fix else "#9e9e9e").grid(
-                    row=i, column=2, sticky="w", padx=6)
-                st = ttk.Label(table, text="—", foreground="#616161")
-                st.grid(row=i, column=3, sticky="w", padx=6)
-                pb = ttk.Progressbar(table, orient="horizontal", length=110, mode="determinate", maximum=100)
-                pb.grid(row=i, column=4, sticky="w", padx=6, pady=1)
-                pv = tk.StringVar(value="")
-                ttk.Label(table, textvariable=pv, width=5).grid(row=i, column=4, sticky="e", padx=(0, 8))
-                res = ttk.Label(table, text="не проверялось", foreground="#616161", wraplength=430, justify="left")
-                res.grid(row=i, column=5, sticky="w")
-                self.status_labels[key], self.result_labels[key] = st, res
-                self.progress_bars[key], self.progress_vars[key] = pb, pv
-
-            lf = ttk.LabelFrame(self, text="Лог", padding=6)
-            lf.pack(fill="both", expand=True, padx=8, pady=8)
-            self.log_widget = scrolledtext.ScrolledText(lf, height=8, state="disabled",
-                                                        font=("Consolas", 9), wrap="word")
-            self.log_widget.pack(fill="both", expand=True)
+            bar = ttk.Frame(self, style="Card.TFrame", padding=(12, 6))
+            bar.pack(fill="x", side="bottom")
             self.status_var = tk.StringVar(value="Готово к работе.")
-            ttk.Label(self, textvariable=self.status_var, relief="sunken", anchor="w",
-                      padding=4).pack(fill="x", side="bottom")
+            ttk.Label(bar, textvariable=self.status_var, background=CARD, foreground=MUT).pack(side="left")
 
-        def _select_all(self, value):
-            for var in self.check_vars.values():
-                var.set(value)
+        def _build_diag_tab(self):
+            tab = ttk.Frame(self.nb, padding=12)
+            self.nb.add(tab, text="  🔍 Диагностика  ")
+            row = ttk.Frame(tab)
+            row.pack(fill="x", pady=(0, 8))
+            self.btn_check = ttk.Button(row, text="Проверить выбранные", style="Accent.TButton",
+                                        command=self.run_all_checks)
+            self.btn_check.pack(side="left", padx=(0, 6))
+            self.btn_fix = ttk.Button(row, text="Исправить выбранное", command=self.run_fixes)
+            self.btn_fix.pack(side="left", padx=6)
+            self.btn_cancel = ttk.Button(row, text="Отмена", command=self.cancel_event.set, state="disabled")
+            self.btn_cancel.pack(side="left", padx=6)
+            ttk.Button(row, text="Выбрать все", command=lambda: self._sel_all(self.tv, True)).pack(side="left", padx=(16, 2))
+            ttk.Button(row, text="Снять все", command=lambda: self._sel_all(self.tv, False)).pack(side="left", padx=2)
+
+            wrap = ttk.Frame(tab, style="Card.TFrame")
+            wrap.pack(fill="both", expand=True)
+            cols = ("sel", "name", "fix", "status", "progress", "result")
+            self.tv = ttk.Treeview(wrap, columns=cols, show="headings", selectmode="browse")
+            for c, t, w, a in (("sel", "✓", 40, "center"), ("name", "Проверка", 330, "w"),
+                               ("fix", "Испр.", 56, "center"), ("status", "Статус", 96, "w"),
+                               ("progress", "Прогресс", 130, "w"), ("result", "Результат", 480, "w")):
+                self.tv.heading(c, text=t)
+                self.tv.column(c, width=w, anchor=a, stretch=(c == "result"))
+            vsb = ttk.Scrollbar(wrap, orient="vertical", command=self.tv.yview)
+            self.tv.configure(yscrollcommand=vsb.set)
+            vsb.pack(side="right", fill="y")
+            self.tv.pack(fill="both", expand=True)
+            for i, (key, title, _c, fix) in enumerate(CHECKS):
+                self.tv.insert("", "end", iid=key,
+                               values=("☑", title, "да" if fix else "—", "—", "", "не проверялось"),
+                               tags=("unknown", "odd" if i % 2 else "even"))
+            for s, c in STATUS_COLOR.items():
+                self.tv.tag_configure(s, foreground=c)
+            self.tv.tag_configure("odd", background=CARD)
+            self.tv.tag_configure("even", background="#222531")
+            self.tv.bind("<Button-1>", self._toggle_click)
+            self.overall = ttk.Progressbar(tab, maximum=100)
+            self.overall.pack(fill="x", pady=(8, 0))
+
+        def _build_tweaks_tab(self):
+            tab = ttk.Frame(self.nb, padding=12)
+            self.nb.add(tab, text="  ⚡ Ускорение  ")
+            ttk.Label(tab, text="Обратимые твики производительности: «Применить» включает выбранные, "
+                                "«Вернуть» возвращает как было. Описание — под списком.",
+                      style="Mut.TLabel").pack(anchor="w", pady=(0, 8))
+            row = ttk.Frame(tab)
+            row.pack(fill="x", pady=(0, 8))
+            ttk.Button(row, text="Обновить состояния",
+                       command=lambda: threading.Thread(target=self._refresh_tweaks_worker, daemon=True).start()
+                       ).pack(side="left", padx=(0, 6))
+            self.btn_apply = ttk.Button(row, text="Применить выбранные", style="Accent.TButton",
+                                        command=lambda: self._run_tweaks(False))
+            self.btn_apply.pack(side="left", padx=6)
+            self.btn_revert = ttk.Button(row, text="Вернуть выбранные", command=lambda: self._run_tweaks(True))
+            self.btn_revert.pack(side="left", padx=6)
+            ttk.Button(row, text="Выбрать все", command=lambda: self._sel_all(self.tw, True)).pack(side="left", padx=(16, 2))
+            ttk.Button(row, text="Снять все", command=lambda: self._sel_all(self.tw, False)).pack(side="left", padx=2)
+
+            wrap = ttk.Frame(tab, style="Card.TFrame")
+            wrap.pack(fill="both", expand=True)
+            cols = ("sel", "name", "state", "note")
+            self.tw = ttk.Treeview(wrap, columns=cols, show="headings", selectmode="browse")
+            for c, t, w, a in (("sel", "✓", 40, "center"), ("name", "Параметр", 560, "w"),
+                               ("state", "Состояние", 130, "w"), ("note", "Примечание", 160, "w")):
+                self.tw.heading(c, text=t)
+                self.tw.column(c, width=w, anchor=a, stretch=(c == "name"))
+            vsb = ttk.Scrollbar(wrap, orient="vertical", command=self.tw.yview)
+            self.tw.configure(yscrollcommand=vsb.set)
+            vsb.pack(side="right", fill="y")
+            self.tw.pack(fill="both", expand=True)
+            for t in TWEAKS:
+                note = "нужен админ" if t["key"] in ("widgets", "deliveryopt") else ""
+                self.tw.insert("", "end", iid=t["key"], values=("☑", t["title"], "?", note), tags=("off",))
+            self.tw.tag_configure("on", foreground=OKC)
+            self.tw.tag_configure("off", foreground=MUT)
+            self.tw.bind("<Button-1>", self._toggle_click)
+            self.tw.bind("<<TreeviewSelect>>", self._tweak_desc)
+            self.desc = tk.Text(tab, height=4, bg=CARD, fg=MUT, insertbackground=FG,
+                                relief="flat", font=("Segoe UI", 10), wrap="word", padx=12, pady=10)
+            self.desc.pack(fill="x", pady=(8, 0))
+            self.desc.insert("end", "Выберите параметр, чтобы увидеть описание и способ отката.")
+            self.desc.configure(state="disabled")
+
+        def _build_monitor_tab(self):
+            tab = ttk.Frame(self.nb, padding=12)
+            self.nb.add(tab, text="  📈 Монитор фризов  ")
+            ttk.Label(tab, text="Ловит подвисания в реальном времени и пишет CSV со снимком системы "
+                                "(ЦП, ОЗУ, диск, активное окно, топ-процессы).",
+                      style="Mut.TLabel").pack(anchor="w", pady=(0, 12))
+            row = ttk.Frame(tab)
+            row.pack(fill="x", pady=(0, 16))
+            self.btn_mon = ttk.Button(row, text="▶  Запустить монитор", style="Accent.TButton",
+                                      command=self.toggle_monitor)
+            self.btn_mon.pack(side="left")
+            ttk.Label(row, text="Порог, с:", style="Mut.TLabel").pack(side="left", padx=(16, 6))
+            self.thresh_var = tk.StringVar(value="0.5")
+            ttk.Spinbox(row, from_=0.2, to=5.0, increment=0.1, width=6,
+                        textvariable=self.thresh_var).pack(side="left")
+            stats = ttk.Frame(tab)
+            stats.pack(fill="x", pady=8)
+            for i, (cap, attr) in enumerate((("Подвисаний", "m_count"), ("Максимум", "m_max"), ("Суммарно", "m_total"))):
+                f = ttk.Frame(stats)
+                f.grid(row=0, column=i, padx=(0, 48), sticky="w")
+                ttk.Label(f, text=cap, style="Mut.TLabel").pack(anchor="w")
+                lbl = ttk.Label(f, text="0", style="Stat.TLabel")
+                lbl.pack(anchor="w")
+                setattr(self, attr, lbl)
+            self.m_max.configure(text="0.00 с")
+            self.m_total.configure(text="0.0 с")
+            ttk.Label(tab, text="Оставьте монитор работать до следующего подвисания, затем откройте вкладку "
+                                "«Диагностика» и сверьте отметки времени из stalls.csv с журналом событий.\n"
+                                "Файл CSV и лог — кнопка «Открыть папку логов» на вкладке «Журнал».",
+                      style="Mut.TLabel", justify="left").pack(anchor="w", pady=(12, 0))
+
+        def _build_log_tab(self):
+            tab = ttk.Frame(self.nb, padding=12)
+            self.nb.add(tab, text="  📜 Журнал  ")
+            row = ttk.Frame(tab)
+            row.pack(fill="x", pady=(0, 8))
+            ttk.Button(row, text="Открыть папку логов", command=self._open_logs).pack(side="left")
+            ttk.Button(row, text="Очистить окно", command=self._clear_log).pack(side="left", padx=6)
+            self.log_widget = scrolledtext.ScrolledText(tab, bg=CARD, fg=FG, insertbackground=FG,
+                                                        relief="flat", font=("Consolas", 9),
+                                                        wrap="word", state="disabled", padx=10, pady=8)
+            self.log_widget.pack(fill="both", expand=True)
+
+        # ---------- общее ----------
+        def _toggle_click(self, event):
+            tv = event.widget
+            if tv.identify_region(event.x, event.y) != "cell" or tv.identify_column(event.x) != "#1":
+                return
+            iid = tv.identify_row(event.y)
+            if iid:
+                v = list(tv.item(iid, "values"))
+                v[0] = "☐" if v[0] == "☑" else "☑"
+                tv.item(iid, values=v)
+
+        def _sel_all(self, tv, on):
+            for iid in tv.get_children():
+                v = list(tv.item(iid, "values"))
+                v[0] = "☑" if on else "☐"
+                tv.item(iid, values=v)
+
+        def _selected(self, tv):
+            return [i for i in tv.get_children() if tv.item(i, "values")[0] == "☑"]
+
+        def _tweak_desc(self, _e=None):
+            sel = self.tw.selection()
+            if not sel:
+                return
+            t = next((x for x in TWEAKS if x["key"] == sel[0]), None)
+            if t:
+                self.desc.configure(state="normal")
+                self.desc.delete("1.0", "end")
+                self.desc.insert("end", t["title"] + "\n" + t["desc"])
+                self.desc.configure(state="disabled")
 
         def _open_logs(self):
             try:
                 os.startfile(LOG_DIR)
             except Exception:
                 messagebox.showinfo("Логи", LOG_DIR)
+
+        def _clear_log(self):
+            self.log_widget.configure(state="normal")
+            self.log_widget.delete("1.0", "end")
+            self.log_widget.configure(state="disabled")
 
         def toggle_monitor(self):
             if self.monitor is None:
@@ -1912,27 +2208,29 @@ def run_gui():
                     th = 0.5
                 self.monitor = StallMonitor(threshold=th, log=self._log)
                 self.monitor.start()
-                self.btn_mon.configure(text="Остановить монитор")
+                self.btn_mon.configure(text="⏹  Остановить монитор")
             else:
                 self.monitor.stop()
                 self.monitor = None
-                self.btn_mon.configure(text="Запустить монитор")
+                self.btn_mon.configure(text="▶  Запустить монитор")
 
-        def _progress_cb(self, key):
+        # ---------- проверки ----------
+        def _progress_cb(self, key, idx, n):
             def cb(pct, note=""):
                 self._ui("progress", key, pct, note)
+                self._ui("overall", (idx - 1) * 100.0 / n + pct / n)
             return cb
 
         def run_all_checks(self):
-            selected = [(k, t, f, fx) for k, t, f, fx in CHECKS if self.check_vars[k].get()]
+            keys = self._selected(self.tv)
+            selected = [c for c in CHECKS if c[0] in keys]
             if not selected:
                 messagebox.showinfo("Нечего проверять", "Отметьте галочками хотя бы один пункт.")
                 return
             self.cancel_event.clear()
             self._ui("busy", True)
-            self._ui("bar", "Выполняется проверка... (DISM может занять несколько минут)")
-            for key, *_ in selected:
-                self._ui("progress", key, 0, "в очереди...")
+            self._ui("overall", 0)
+            self._ui("bar", "Выполняется проверка...")
             threading.Thread(target=self._checks_worker, args=(selected,), daemon=True).start()
 
         def _checks_worker(self, selected):
@@ -1947,7 +2245,7 @@ def run_gui():
                     self._ui("progress", key, 0, "проверяется...")
                     self._log(f"Проверка: {title}...")
                     try:
-                        status, text = fn(progress=self._progress_cb(key), cancel=self.cancel_event)
+                        status, text = fn(progress=self._progress_cb(key, i, n), cancel=self.cancel_event)
                     except Exception as e:
                         status, text = "unknown", f"Ошибка: {e}"
                     self._ui("status", key, status, text)
@@ -1955,25 +2253,25 @@ def run_gui():
                     if status in ("warn", "error"):
                         problems += 1
             finally:
+                self._ui("overall", 100)
                 self._ui("busy", False)
                 self._ui("bar", f"Проверка завершена. Найдено проблем: {problems}.")
 
         def run_fixes(self):
-            selected = [(k, t, f) for k, t, _c, f in CHECKS if self.check_vars[k].get() and f]
+            keys = self._selected(self.tv)
+            selected = [(k, t, f) for k, t, _c, f in CHECKS if k in keys and f]
             if not selected:
-                messagebox.showinfo("Нечего исправлять",
-                                    "У отмеченных пунктов нет автоисправления (колонка «Испр.» = «да»).")
+                messagebox.showinfo("Нечего исправлять", "У отмеченных пунктов нет автоисправления.")
                 return
-            warn = ("\n\nВНИМАНИЕ: «Сеть» сбрасывает Winsock/IP, «Файловая система» планирует chkdsk при "
-                    "загрузке, HAGS/питание требуют перезагрузки; «Системные файлы» — DISM+SFC (долго); "
-                    "«Вирусы» — быстрое сканирование Defender (5–15 мин); «Реестр» снимает блокировки "
-                    "и восстанавливает Winlogon. Сначала создайте точку восстановления!")
+            warn = ("\n\nВНИМАНИЕ: «Сеть» сбрасывает Winsock/IP, «Файловая система» планирует chkdsk, "
+                    "HAGS/питание требуют перезагрузки; «Системные файлы» — DISM+SFC (долго); "
+                    "«Вирусы» — сканирование Defender (5–15 мин). Сначала создайте точку восстановления!")
             if not messagebox.askyesno("Подтверждение", "Будут выполнены:\n\n" +
                                        "\n".join(f"• {t}" for _, t, _ in selected) + warn + "\n\nПродолжить?"):
                 return
             self.cancel_event.clear()
             self._ui("busy", True)
-            self._ui("bar", "Выполняется исправление...")
+            self._ui("overall", 0)
             threading.Thread(target=self._fix_worker, args=(selected,), daemon=True).start()
 
         def _fix_worker(self, selected):
@@ -1981,20 +2279,58 @@ def run_gui():
             try:
                 for i, (key, title, fn) in enumerate(selected, start=1):
                     if self.cancel_event.is_set():
-                        self._log("Исправления отменены пользователем.")
+                        self._log("Исправления отменены.")
                         break
                     self._ui("bar", f"[{i}/{n}] Исправление: {title}")
                     self._ui("progress", key, 0, "исправление...")
                     self._log(f"Исправление: {title}...")
                     try:
-                        result = fn(progress=self._progress_cb(key), cancel=self.cancel_event)
+                        result = fn(progress=self._progress_cb(key, i, n), cancel=self.cancel_event)
                     except Exception as e:
                         result = f"Ошибка: {e}"
                     self._ui("progress", key, 100, "")
                     self._log(f"  → {result}")
             finally:
+                self._ui("overall", 100)
                 self._ui("busy", False)
                 self._ui("bar", "Исправления выполнены. Некоторые требуют перезагрузки.")
+
+        # ---------- твики ----------
+        def _refresh_tweaks_worker(self):
+            self._log("Обновление состояний твиков...")
+            try:
+                for key, on in tweaks_status():
+                    self._ui("tweak", key, on)
+            except Exception as e:
+                self._log(f"Ошибка чтения твиков: {e}")
+
+        def _run_tweaks(self, revert):
+            keys = self._selected(self.tw)
+            if not keys:
+                messagebox.showinfo("Нечего применять", "Отметьте параметры галочками.")
+                return
+            titles = [t["title"] for t in TWEAKS if t["key"] in keys]
+            verb = "Вернуть к значениям по умолчанию" if revert else "Применить"
+            if not messagebox.askyesno("Подтверждение", f"{verb}:\n\n" + "\n".join("• " + t for t in titles) +
+                                       "\n\nПродолжить?"):
+                return
+            self.cancel_event.clear()
+            self._ui("busy", True)
+            threading.Thread(target=self._tweaks_worker, args=(keys, revert), daemon=True).start()
+
+        def _tweaks_worker(self, keys, revert):
+            try:
+                def cb(pct, note=""):
+                    self._ui("overall", pct)
+                    self._ui("bar", note)
+                res = apply_tweaks(keys, revert=revert, progress=cb, cancel=self.cancel_event)
+                for key, ok in res:
+                    t = next(x for x in TWEAKS if x["key"] == key)
+                    self._log(f"Твик «{t['title']}»: {'OK' if ok else 'не удалось'}")
+                self._refresh_tweaks_worker()
+            finally:
+                self._ui("busy", False)
+                self._ui("bar", "Твики обработаны. Часть эффектов видна после перезагрузки/перезапуска Explorer.")
 
         def _on_close(self):
             if self.monitor:
@@ -2002,11 +2338,11 @@ def run_gui():
             self.destroy()
 
     App().mainloop()
-
+    
 # ---------- ТОЧКА ВХОДА ----------
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="CHECK_WIN — диагностика Windows 11 и поиск причин подвисаний")
+    parser = argparse.ArgumentParser(description="CHECK_WIN — диагpностика Windows 11 и поиск причин подвисаний")
     parser.add_argument("--cli", action="store_true", help="Проверки в консоли, без GUI (код возврата = число проблем)")
     parser.add_argument("--monitor", type=float, default=0, metavar="МИНУТ",
                         help="Монитор подвисаний N минут (без GUI), CSV в каталоге логов")
