@@ -56,12 +56,10 @@ jobs:
       - name: Build EXE with PyInstaller
         shell: pwsh
         run: |
-          pyinstaller --onefile --windowed --uac-admin --name Win11Fix `
+          pyinstaller --onefile --windowed --uac-admin --name Win11Fix --icon=icon.ico `
             --version-file version_info.txt `
             --collect-all sv_ttk `
-            --hidden-import pystray `
-            --hidden-import pystray._win32 `
-            --hidden-import PIL `
+            --hidden-import pystray --hidden-import pystray._win32 --hidden-import PIL `
             diagnostic.py
 
       # ---------- ПОДПИСЬ (самоподписанный сертификат) ----------
