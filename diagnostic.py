@@ -45,7 +45,7 @@ try:
 except ImportError:
     psutil = None
 
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.5.0"
 IS_WIN = os.name == "nt"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -1801,6 +1801,336 @@ def apply_tweaks(keys, revert=False, progress=None, cancel=None):
     _report(progress, 100)
     return results
 
+# =====================================================================
+# НОВОЕ В 1.5.0 — вся очередь идей:
+#  1) winget: обновления программ   2) авто-точка восстановления (GUI)
+#  3) DPC/ISR + трасса WPR          4) HTML-отчёт
+#  5) загрузка/эффект твиков        6) трей-монитор (pystray, опционально)
+#  7) драйверы Windows Update       8) настройки JSON
+#  9) тема dark/light + sv-ttk (GUI, опционально)
+# =====================================================================
+
+# --- 8) Настройки между запусками ---
+SETTINGS_PATH = os.path.join(LOG_DIR, "settings.json")
+_DEFAULT_SETTINGS = {"checks": None, "tweaks": None, "threshold": 0.5, "auto_restore": True,
+                     "theme": "dark", "perf_before": None, "perf_after": None}
+
+def load_settings():
+    try:
+        with open(SETTINGS_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        out = dict(_DEFAULT_SETTINGS)
+        out.update(data if isinstance(data, dict) else {})
+        return out
+    except (OSError, ValueError):
+        return dict(_DEFAULT_SETTINGS)
+
+def save_settings(settings):
+    try:
+        with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
+            json.dump(settings, f, ensure_ascii=False, indent=1)
+        return True
+    except OSError:
+        return False
+
+# --- 1) winget: устаревшие программы ---
+def _parse_winget(out):
+    items = []
+    for line in out.splitlines():
+        line = line.rstrip()
+        if not line or set(line.strip()) <= {"-", " "}:
+            continue
+        parts = re.split(r"\s{2,}", line.strip())
+        if len(parts) >= 4 and parts[-1] in ("winget", "msstore"):
+            items.append({"name": parts[0], "id": parts[1], "version": parts[2], "available": parts[3]})
+    return items
+
+def check_winget(progress=None, cancel=None):
+    _report(progress, 10, "winget upgrade")
+    out, rc = run_native(["winget", "upgrade", "--include-unknown", "--accept-source-agreements"], timeout=240)
+    _report(progress, 80, "анализ")
+    items = _parse_winget(out)
+    for it in items:
+        logger.info("winget: %s [%s] %s -> %s", it["name"], it["id"], it["version"], it["available"])
+    _report(progress, 100)
+    if items:
+        return "warn", f"{len(items)} программ с обновлениями (список в логе) — обновите"
+    if rc == 0:
+        return "ok", "Все программы актуальны (winget)"
+    return "unknown", "winget недоступен или ошибка"
+
+def fix_winget(progress=None, cancel=None):
+    _report(progress, 1, "winget upgrade --all")
+    rc, text = run_stream(["winget", "upgrade", "--all", "--silent",
+                           "--accept-package-agreements", "--accept-source-agreements"],
+                          progress=progress, timeout=3600, pct_from=1, pct_to=98, cancel=cancel)
+    logger.info("winget rc=%s tail=%s", rc, text[-400:])
+    _report(progress, 100)
+    if rc == 0:
+        return "Обновление программ завершено (winget)."
+    return f"winget завершился с кодом {rc} (часть пакетов могла требовать ручного шага, см. лог)."
+
+# --- 3) DPC/ISR: нагрузка ядра драйверами + трасса WPR для анализа по драйверам ---
+_DPC_SNAP = ("Get-CimInstance Win32_PerfRawData_PerfOS_Processor -Filter \"Name='_Total'\" | "
+             "Select-Object PercentDPCTime, PercentInterruptTime, Timestamp_Sys100NS | ConvertTo-Json -Compress")
+
+def compute_dpc(a, b):
+    try:
+        dt = float(b["Timestamp_Sys100NS"]) - float(a["Timestamp_Sys100NS"])
+        if dt <= 0:
+            return None
+        dpc = (float(b["PercentDPCTime"]) - float(a["PercentDPCTime"])) / dt * 100
+        intr = (float(b["PercentInterruptTime"]) - float(a["PercentInterruptTime"])) / dt * 100
+        return max(0.0, dpc), max(0.0, intr)
+    except (KeyError, TypeError, ValueError):
+        return None
+
+def check_dpc(progress=None, cancel=None):
+    _report(progress, 15, "снимок 1")
+    a = ps_json(_DPC_SNAP, timeout=60)
+    for i, p in enumerate((35, 55, 75)):
+        _report(progress, p, f"замер {i+1}/3 с")
+        time.sleep(1.0)
+    _report(progress, 85, "снимок 2")
+    b = ps_json(_DPC_SNAP, timeout=60)
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return "unknown", "Нет данных счётчиков DPC"
+    res = compute_dpc(a, b)
+    _report(progress, 100)
+    if res is None:
+        return "unknown", "Не удалось вычислить DPC"
+    dpc, intr = res
+    text = f"DPC {dpc:.1f}%, прерывания {intr:.1f}%"
+    logger.info("dpc: %.2f%% interrupts: %.2f%%", dpc, intr)
+    if dpc >= 15 or intr >= 15:
+        return "error", text + " — драйвер грузит ядро (исправление соберёт трассу)"
+    if dpc >= 5 or intr >= 5:
+        return "warn", text + " — повышенная нагрузка драйверов"
+    return "ok", text
+
+def fix_dpc(progress=None, cancel=None):
+    """30-с трасса WPR (профиль CPU, включает DPC/ISR) → анализ по драйверам в WPA/LatencyMon."""
+    etl = os.path.join(LOG_DIR, "dpc_trace.etl")
+    _report(progress, 5, "wpr -start CPU")
+    out, rc = run_native(["wpr", "-start", "CPU", "-filemode"], timeout=60)
+    if rc != 0:
+        return "WPR недоступен. Установите LatencyMon и запустите его во время фриза."
+    for i in range(30):
+        if cancel is not None and cancel.is_set():
+            run_native(["wpr", "-cancel"], timeout=60)
+            return "Сбор трассы отменён."
+        _report(progress, 5 + 85 * (i + 1) / 30, f"запись трассы {i+1}/30 с")
+        time.sleep(1.0)
+    _report(progress, 92, "wpr -stop")
+    out, rc = run_native(["wpr", "-stop", etl], timeout=300)
+    _report(progress, 100)
+    if rc == 0:
+        return f"Трасса сохранена: {etl}. Откройте в Windows Performance Analyzer (DPC/ISR по драйверам) или LatencyMon."
+    return "Не удалось остановить трассу (см. лог)."
+
+# --- 5) Время загрузки и эффект твиков ---
+_BOOT_PS = (
+    "$ev=@(Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-Diagnostics-Performance/Operational';Id=100} -MaxEvents 10 -EA SilentlyContinue); "
+    "$out=foreach ($e in $ev) { [xml]$x=$e.ToXml(); $d=@{}; foreach ($n in $x.Event.EventData.Data) { $d[$n.Name]=$n.'#text' }; "
+    "[pscustomobject]@{T=$e.TimeCreated.ToString('yyyy-MM-dd HH:mm'); Boot=[int]$d['BootTime']; Main=[int]$d['MainPathBootTime']; Post=[int]$d['BootPostBootTime']} }; "
+    "ConvertTo-Json -InputObject @($out) -Compress")
+
+def _boot_stats(boots):
+    vals = [b.get("Boot") for b in boots if isinstance(b, dict)
+            and isinstance(b.get("Boot"), (int, float)) and b.get("Boot") > 0]
+    if not vals:
+        return None, None
+    last = vals[0] / 1000.0
+    prev = sorted(vals[1:])
+    med = None
+    if prev:
+        mid = len(prev) // 2
+        med = (prev[mid] if len(prev) % 2 else (prev[mid - 1] + prev[mid]) / 2) / 1000.0
+    return last, med
+
+def check_boot(progress=None, cancel=None):
+    _report(progress, 30, "журнал загрузки")
+    boots = as_list(ps_json(_BOOT_PS, timeout=120))
+    _report(progress, 100)
+    last, med = _boot_stats(boots)
+    if last is None:
+        return "unknown", "Нет данных о загрузках (журнал Diagnostics-Performance пуст/отключён)"
+    for b in boots[:10]:
+        logger.info("boot: %s %s мс", b.get("T"), b.get("Boot"))
+    text = f"последняя загрузка {last:.0f} с"
+    if med:
+        text += f", обычно {med:.0f} с"
+        if last > max(60.0, med * 1.5):
+            return "warn", text + " — загрузка заметно медленнее обычного"
+    elif last > 90:
+        return "warn", text + " — долгая загрузка"
+    return "ok", text
+
+def perf_snapshot():
+    """Метрики «до/после» твиков: время загрузки + DPC%."""
+    snap = {"boot_s": None, "dpc_pct": None, "t": datetime.now().strftime("%Y-%m-%d %H:%M")}
+    try:
+        last, _ = _boot_stats(as_list(ps_json(_BOOT_PS, timeout=120)))
+        snap["boot_s"] = round(last, 1) if last else None
+    except Exception:
+        pass
+    try:
+        a = ps_json(_DPC_SNAP, timeout=60)
+        time.sleep(2)
+        b = ps_json(_DPC_SNAP, timeout=60)
+        r = compute_dpc(a, b) if isinstance(a, dict) and isinstance(b, dict) else None
+        if r:
+            snap["dpc_pct"] = round(r[0], 2)
+    except Exception:
+        pass
+    return snap
+
+# --- 7) Драйверы через Windows Update + прошивки дисков ---
+_WUDRV_PS = (
+    "$s=New-Object -ComObject Microsoft.Update.Session; $sr=$s.CreateUpdateSearcher(); "
+    "$r=$sr.Search(\"IsInstalled=0 AND Type='Driver'\"); "
+    "$u=@($r.Updates | Select-Object Title); ConvertTo-Json -InputObject $u -Compress")
+
+def check_drivers_update(progress=None, cancel=None):
+    _report(progress, 20, "поиск драйверов в Windows Update")
+    data = ps_json(_WUDRV_PS, timeout=300)
+    _report(progress, 80, "прошивки дисков")
+    fw = ps_json("@(Get-PhysicalDisk -EA SilentlyContinue | Select-Object FriendlyName, FirmwareVersion) "
+                 "| ConvertTo-Json -Compress")
+    for d in as_list(fw):
+        if isinstance(d, dict):
+            logger.info("firmware: %s = %s", d.get("FriendlyName"), d.get("FirmwareVersion"))
+    _report(progress, 100)
+    if data is None:
+        return "unknown", "Не удалось опросить Windows Update"
+    ups = [u for u in as_list(data) if isinstance(u, dict)]
+    for u in ups:
+        logger.info("wu driver: %s", u.get("Title"))
+    if ups:
+        return "warn", f"{len(ups)} обновлений драйверов в Windows Update (исправление откроет необязательные обновления)"
+    return "ok", "Обновлений драйверов в Windows Update нет"
+
+def fix_drivers_update(progress=None, cancel=None):
+    _report(progress, 50)
+    try:
+        os.startfile("ms-settings:windowsupdate-optionalupdates")
+        _report(progress, 100)
+        return ("Открыты «Необязательные обновления» — отметьте драйверы и установите. "
+                "Прошивки SSD обновляйте утилитой производителя (версии в логе).")
+    except Exception:
+        _report(progress, 100)
+        return "Откройте Параметры → Центр обновления → Дополнительные параметры → Необязательные обновления."
+
+# --- 4) HTML-отчёт ---
+def read_stalls_csv(limit=200):
+    p = os.path.join(LOG_DIR, "stalls.csv")
+    try:
+        with open(p, encoding="utf-8", newline="") as f:
+            rows = list(csv.DictReader(f, delimiter=";"))
+        return rows[-limit:]
+    except OSError:
+        return []
+
+def export_html_report(results, tweaks=(), stalls=(), path=None, perf=None):
+    """results=[(key,title,status,text)]; tweaks=[(key,title,on)]; stalls=[dict]; perf={'before':..,'after':..}."""
+    def esc(s):
+        return str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    counts = {"ok": 0, "warn": 0, "error": 0, "unknown": 0}
+    colors = {"ok": "#3fb96f", "warn": "#e8a13c", "error": "#e5534b", "unknown": "#8b90a0"}
+    rows = []
+    for key, title, status, text in results:
+        counts[status] = counts.get(status, 0) + 1
+        rows.append(f"<tr><td>{esc(title)}</td><td style='color:{colors.get(status, '#fff')}'>"
+                    f"{status.upper()}</td><td>{esc(text)}</td></tr>")
+    twrows = "".join(f"<tr><td>{esc(t)}</td><td>{'включено' if on else ('выключено' if on is False else '?')}</td></tr>"
+                     for _, t, on in tweaks)
+    strows = "".join(f"<tr><td>{esc(r.get('time', ''))}</td><td>{esc(r.get('stall_s', ''))}</td>"
+                     f"<td>{esc(r.get('cpu_pct', ''))}</td><td>{esc(r.get('ram_pct', ''))}</td>"
+                     f"<td>{esc(r.get('disk_busy_pct', ''))}</td><td>{esc(r.get('top_processes', ''))}</td></tr>"
+                     for r in stalls)
+    perfhtml = ""
+    if perf and (perf.get("before") or perf.get("after")):
+        perfhtml = ("<h2>Эффект твиков (до/после)</h2><table><tr><th></th><th>Загрузка, с</th><th>DPC, %</th></tr>")
+        for label, key in (("До", "before"), ("После", "after")):
+            p = perf.get(key) or {}
+            perfhtml += f"<tr><td>{label}</td><td>{esc(p.get('boot_s', '—'))}</td><td>{esc(p.get('dpc_pct', '—'))}</td></tr>"
+        perfhtml += "</table>"
+    html = f"""<!doctype html><html lang='ru'><head><meta charset='utf-8'>
+<title>CHECK_WIN отчёт</title><style>
+body{{background:#16181f;color:#e8eaf0;font-family:Segoe UI,Arial,sans-serif;margin:24px}}
+h1{{color:#4f8cff}} h2{{margin-top:28px}} table{{border-collapse:collapse;width:100%;margin:12px 0}}
+td,th{{border:1px solid #2d3345;padding:6px 10px;text-align:left;font-size:14px}}
+th{{background:#262a36}} .sum span{{margin-right:18px}}
+</style></head><body>
+<h1>CHECK_WIN v{APP_VERSION} — отчёт {datetime.now():%Y-%m-%d %H:%M}</h1>
+<p class='sum'><span>OK: {counts['ok']}</span><span style='color:#e8a13c'>Внимание: {counts['warn']}</span>
+<span style='color:#e5534b'>Ошибки: {counts['error']}</span><span>?: {counts['unknown']}</span></p>
+<h2>Диагностика</h2><table><tr><th>Проверка</th><th>Статус</th><th>Результат</th></tr>{''.join(rows)}</table>
+<h2>Твики ускорения</h2><table><tr><th>Параметр</th><th>Состояние</th></tr>{twrows}</table>
+{perfhtml}
+<h2>Подвисания (stalls.csv)</h2><table><tr><th>Время</th><th>Длительность, с</th><th>ЦП, %</th>
+<th>ОЗУ, %</th><th>Диск, %</th><th>Топ-процессы</th></tr>{strows}</table>
+</body></html>"""
+    path = path or os.path.join(LOG_DIR, "report-" + datetime.now().strftime("%Y%m%d-%H%M%S") + ".html")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(html)
+    return path
+
+# --- 6) Трей-монитор (pystray + Pillow — опциональные зависимости) ---
+def run_tray(minutes=60.0, threshold=0.5):
+    mon = StallMonitor(threshold=threshold, log=lambda m: logger.info(m))
+    try:
+        import pystray
+        from PIL import Image, ImageDraw
+    except ImportError:
+        print("pystray/Pillow не установлены — консольный режим (pip install pystray pillow).")
+        return run_cli(minutes, threshold)
+    img = Image.new("RGB", (64, 64), "#16181f")
+    d = ImageDraw.Draw(img)
+    d.ellipse((8, 8, 56, 56), fill="#4f8cff")
+    d.text((22, 22), "CW", fill="#ffffff")
+    mon.start()
+    stop_ev = threading.Event()
+    last_notified = [0]
+
+    def _watch_notify(icon):
+        while not stop_ev.is_set():
+            if mon.stats["stalls"] > last_notified[0]:
+                last_notified[0] = mon.stats["stalls"]
+                try:
+                    icon.notify(f"Подвисание #{mon.stats['stalls']} (макс {mon.stats['max']:.1f} с)", "CHECK_WIN")
+                except Exception:
+                    pass
+            stop_ev.wait(2)
+
+    def _quit(icon, item):
+        stop_ev.set()
+        mon.stop()
+        icon.stop()
+
+    def _logs(icon, item):
+        try:
+            os.startfile(LOG_DIR)
+        except Exception:
+            pass
+
+    def _stats(icon, item):
+        try:
+            icon.notify(f"Подвисаний: {mon.stats['stalls']}, макс {mon.stats['max']:.2f} с", "CHECK_WIN")
+        except Exception:
+            pass
+
+    icon = pystray.Icon("CHECK_WIN", img, "CHECK_WIN монитор",
+                        menu=pystray.Menu(pystray.MenuItem("Статистика", _stats),
+                                          pystray.MenuItem("Открыть логи", _logs),
+                                          pystray.MenuItem("Выход", _quit)))
+    threading.Thread(target=_watch_notify, args=(icon,), daemon=True).start()
+    if minutes > 0:
+        threading.Timer(minutes * 60, lambda: _quit(icon, None)).start()
+    icon.run()
+    mon.stop()
+    return mon.stats["stalls"]
+
 # ---------- РЕЕСТР ПРОВЕРОК ----------
 
 CHECKS = [
@@ -1813,15 +2143,19 @@ CHECKS = [
     ("filesystem",  "Файловая система / chkdsk",          check_filesystem,   fix_filesystem),
     ("events",      "Журнал событий: маркеры подвисаний", check_event_log,    None),
     ("devices",     "Устройства и драйверы",              check_devices,      None),
+    ("drivers_update", "Драйверы: обновления Windows Update", check_drivers_update, fix_drivers_update),
     ("gpu",         "Планирование GPU (HAGS)",            check_gpu,          fix_gpu),
     ("sysmain",     "SysMain / Superfetch (HDD)",         check_sysmain,      fix_sysmain),
     ("startup",     "Автозагрузка",                       check_startup,      None),
     ("installed",   "Установленные программы",            check_installed,    None),
+    ("winget",      "Обновления программ (winget)",       check_winget,       fix_winget),
     ("registry",    "Реестр: малварь и блокировки",       check_registry,     fix_registry),
     ("hosts",       "Файл hosts",                         check_hosts,        fix_hosts),
     ("tasks",       "Задачи планировщика",                check_tasks,        None),
     ("virus",       "Вирусы: Defender и угрозы",          check_virus,        fix_virus),
+    ("dpc",         "DPC/ISR: нагрузка драйверов",        check_dpc,          fix_dpc),
     ("power",       "Питание: быстрый запуск, USB, PCIe", check_power,        fix_power),
+    ("boot",        "Время загрузки Windows",             check_boot,         None),
     ("wu",          "Служба Windows Update",              check_windows_update, fix_windows_update),
     ("defender",    "Защита Microsoft Defender",          check_defender,     fix_defender),
     ("network",     "Сеть и интернет",                    check_network,      fix_network),
@@ -1879,14 +2213,18 @@ def run_cli(monitor_minutes=0.0, threshold=0.5):
 
 # ---------- GUI v1.4: тёмная тема, вкладки «Диагностика / Ускорение / Монитор / Журнал» ----------
 
+# ---------- GUI v1.5: темы dark/light (+sv-ttk), авто-точка восстановления, HTML-отчёт, настройки ----------
+
 def run_gui():
     import tkinter as tk
     from tkinter import ttk, messagebox, scrolledtext
 
-    BG, CARD, CARD2 = "#16181f", "#1f222c", "#262a36"
-    FG, MUT, ACC = "#e8eaf0", "#8b90a0", "#4f8cff"
-    OKC, WARNC, ERRC, SEL = "#3fb96f", "#e8a13c", "#e5534b", "#2d3345"
-    STATUS_COLOR = {"ok": OKC, "warn": WARNC, "error": ERRC, "unknown": MUT}
+    PAL = {
+        "dark":  {"BG": "#16181f", "CARD": "#1f222c", "CARD2": "#262a36", "FG": "#e8eaf0", "MUT": "#8b90a0",
+                  "ACC": "#4f8cff", "OK": "#3fb96f", "WARN": "#e8a13c", "ERR": "#e5534b", "SEL": "#2d3345", "ODD": "#222531"},
+        "light": {"BG": "#f3f4f8", "CARD": "#ffffff", "CARD2": "#e8eaf1", "FG": "#1c1e26", "MUT": "#6b7080",
+                  "ACC": "#2f6fe4", "OK": "#1f8a4c", "WARN": "#b26a00", "ERR": "#c23b32", "SEL": "#d6e2ff", "ODD": "#f7f8fc"},
+    }
 
     def pbar(pct):
         n = int(round(pct / 20))
@@ -1895,59 +2233,89 @@ def run_gui():
     class App(tk.Tk):
         def __init__(self):
             super().__init__()
+            self.settings = load_settings()
             self.title(f"CHECK_WIN v{APP_VERSION}")
             self.geometry("1200x860")
             self.minsize(1060, 720)
-            self.configure(bg=BG)
-            self._init_style()
             self.ui_queue = queue.Queue()
             self.cancel_event = threading.Event()
             self.monitor = None
+            self.last_results = {}
+            self.tweak_state = {}
+            self._init_style()
             self._build_ui()
+            self._apply_saved_selections()
             self.after(100, self._poll)
             self.protocol("WM_DELETE_WINDOW", self._on_close)
             threading.Thread(target=self._refresh_tweaks_worker, daemon=True).start()
             if not is_admin():
                 self._log("[!] Нет прав администратора — часть проверок и твиков недоступна.")
-                if messagebox.askyesno("Нужны права администратора",
-                                       "Перезапустить программу от имени администратора?"):
+                if messagebox.askyesno("Нужны права администратора", "Перезапустить программу от имени администратора?"):
                     if relaunch_as_admin():
-                        self.destroy()
+                        self._save_and_close()
                         return
 
+        # ---------- стиль / темы ----------
         def _init_style(self):
+            theme = self.settings.get("theme", "dark")
+            self.P = PAL.get(theme, PAL["dark"])
+            P = self.P
+            self.configure(bg=P["BG"])
             st = ttk.Style(self)
-            st.theme_use("clam")
-            st.configure(".", background=BG, foreground=FG, font=("Segoe UI", 10),
+            try:
+                import sv_ttk
+                sv_ttk.set_theme(theme)
+            except Exception:
+                st.theme_use("clam")
+            st.configure(".", background=P["BG"], foreground=P["FG"], font=("Segoe UI", 10),
                          borderwidth=0, focusthickness=0)
-            st.configure("TFrame", background=BG)
-            st.configure("Card.TFrame", background=CARD)
-            st.configure("TLabel", background=BG, foreground=FG)
-            st.configure("Mut.TLabel", background=BG, foreground=MUT)
-            st.configure("H1.TLabel", background=BG, foreground=FG, font=("Segoe UI Semibold", 16))
-            st.configure("Stat.TLabel", background=BG, foreground=ACC, font=("Segoe UI Semibold", 26))
-            st.configure("TButton", background=CARD2, foreground=FG, padding=(14, 8), relief="flat")
-            st.map("TButton", background=[("active", SEL), ("disabled", CARD)],
-                   foreground=[("disabled", MUT)])
-            st.configure("Accent.TButton", background=ACC, foreground="#ffffff")
-            st.map("Accent.TButton", background=[("active", "#6ba1ff"), ("disabled", CARD)],
-                   foreground=[("disabled", MUT)])
-            st.configure("TNotebook", background=BG, borderwidth=0, tabmargins=(8, 6, 8, 0))
-            st.configure("TNotebook.Tab", background=CARD, foreground=MUT, padding=(20, 10),
+            st.configure("TFrame", background=P["BG"])
+            st.configure("Card.TFrame", background=P["CARD"])
+            st.configure("TLabel", background=P["BG"], foreground=P["FG"])
+            st.configure("Mut.TLabel", background=P["BG"], foreground=P["MUT"])
+            st.configure("H1.TLabel", background=P["BG"], foreground=P["FG"], font=("Segoe UI Semibold", 16))
+            st.configure("Stat.TLabel", background=P["BG"], foreground=P["ACC"], font=("Segoe UI Semibold", 26))
+            st.configure("TButton", background=P["CARD2"], foreground=P["FG"], padding=(14, 8), relief="flat")
+            st.map("TButton", background=[("active", P["SEL"]), ("disabled", P["CARD"])],
+                   foreground=[("disabled", P["MUT"])])
+            st.configure("Accent.TButton", background=P["ACC"], foreground="#ffffff")
+            st.map("Accent.TButton", background=[("active", P["SEL"]), ("disabled", P["CARD"])],
+                   foreground=[("disabled", P["MUT"])])
+            st.configure("TNotebook", background=P["BG"], borderwidth=0, tabmargins=(8, 6, 8, 0))
+            st.configure("TNotebook.Tab", background=P["CARD"], foreground=P["MUT"], padding=(20, 10),
                          font=("Segoe UI Semibold", 10))
-            st.map("TNotebook.Tab", background=[("selected", CARD2)], foreground=[("selected", FG)])
-            st.configure("Treeview", background=CARD, fieldbackground=CARD, foreground=FG,
+            st.map("TNotebook.Tab", background=[("selected", P["CARD2"])], foreground=[("selected", P["FG"])])
+            st.configure("Treeview", background=P["CARD"], fieldbackground=P["CARD"], foreground=P["FG"],
                          rowheight=28, borderwidth=0, font=("Segoe UI", 10))
-            st.configure("Treeview.Heading", background=CARD2, foreground=MUT,
+            st.configure("Treeview.Heading", background=P["CARD2"], foreground=P["MUT"],
                          font=("Segoe UI Semibold", 9), relief="flat", padding=(6, 6))
-            st.map("Treeview", background=[("selected", SEL)], foreground=[("selected", FG)])
-            st.map("Treeview.Heading", background=[("active", SEL)])
-            st.configure("Horizontal.TProgressbar", troughcolor=CARD2, background=ACC,
+            st.map("Treeview", background=[("selected", P["SEL"])], foreground=[("selected", P["FG"])])
+            st.configure("Horizontal.TProgressbar", troughcolor=P["CARD2"], background=P["ACC"],
                          borderwidth=0, thickness=8)
-            st.configure("Vertical.TScrollbar", troughcolor=BG, background=CARD2,
-                         arrowcolor=MUT, borderwidth=0)
-            st.configure("TSpinbox", fieldbackground=CARD2, foreground=FG, insertcolor=FG,
-                         arrowcolor=MUT, borderwidth=0)
+            st.configure("Vertical.TScrollbar", troughcolor=P["BG"], background=P["CARD2"],
+                         arrowcolor=P["MUT"], borderwidth=0)
+            st.configure("TSpinbox", fieldbackground=P["CARD2"], foreground=P["FG"], insertcolor=P["FG"],
+                         arrowcolor=P["MUT"], borderwidth=0)
+
+        def _toggle_theme(self):
+            self.settings["theme"] = "light" if self.settings.get("theme", "dark") == "dark" else "dark"
+            snap_tv = {i: (list(self.tv.item(i, "values")), self.tv.item(i, "tags")) for i in self.tv.get_children()}
+            snap_tw = {i: (list(self.tw.item(i, "values")), self.tw.item(i, "tags")) for i in self.tw.get_children()}
+            th = self.thresh_var.get()
+            mon_running = self.monitor is not None
+            for w in self.winfo_children():
+                w.destroy()
+            self._init_style()
+            self._build_ui()
+            for i, (v, tg) in snap_tv.items():
+                self.tv.item(i, values=v, tags=tg)
+            for i, (v, tg) in snap_tw.items():
+                self.tw.item(i, values=v, tags=tg)
+            self.thresh_var.set(th)
+            if mon_running:
+                self.btn_mon.configure(text="⏹  Остановить монитор")
+            save_settings(self.settings)
+            self._log("Тема: " + self.settings["theme"])
 
         # ---------- поток-безопасный вывод ----------
         def _log(self, msg):
@@ -1970,22 +2338,26 @@ def run_gui():
                         self.log_widget.configure(state="disabled")
                     elif k == "status":
                         _, key, status, text = it
-                        label = STATUS_LABELS.get(status, ("?",))[0]
-                        v = list(self.tv.item(key, "values"))
-                        v[3], v[5] = label, text
-                        v[4] = pbar(100) if status != "unknown" else "?"
-                        self.tv.item(key, values=v, tags=(status, self._stripe(key)))
+                        if self.tv.exists(key):
+                            label = STATUS_LABELS.get(status, ("?",))[0]
+                            v = list(self.tv.item(key, "values"))
+                            v[3], v[5] = label, text
+                            v[4] = pbar(100) if status != "unknown" else "?"
+                            self.tv.item(key, values=v, tags=(status, self._stripe(key)))
                     elif k == "progress":
                         _, key, pct, note = it
-                        v = list(self.tv.item(key, "values"))
-                        v[4] = pbar(pct)
-                        v[5] = f"{pct:.0f}% — {note}" if note else f"{pct:.0f}%"
-                        self.tv.item(key, values=v)
+                        if self.tv.exists(key):
+                            v = list(self.tv.item(key, "values"))
+                            v[4] = pbar(pct)
+                            v[5] = f"{pct:.0f}% — {note}" if note else f"{pct:.0f}%"
+                            self.tv.item(key, values=v)
                     elif k == "tweak":
                         _, key, on = it
-                        v = list(self.tw.item(key, "values"))
-                        v[2] = "включено" if on else ("выключено" if on is False else "?")
-                        self.tw.item(key, values=v, tags=("on" if on else "off",))
+                        self.tweak_state[key] = on
+                        if self.tw.exists(key):
+                            v = list(self.tw.item(key, "values"))
+                            v[2] = "включено" if on else ("выключено" if on is False else "?")
+                            self.tw.item(key, values=v, tags=("on" if on else "off",))
                     elif k == "overall":
                         self.overall.configure(value=it[1])
                     elif k == "bar":
@@ -2010,6 +2382,7 @@ def run_gui():
 
         # ---------- построение интерфейса ----------
         def _build_ui(self):
+            P = self.P
             head = ttk.Frame(self, padding=(16, 12))
             head.pack(fill="x")
             ttk.Label(head, text="CHECK_WIN", style="H1.TLabel").pack(side="left")
@@ -2017,7 +2390,8 @@ def run_gui():
                       style="Mut.TLabel").pack(side="left", padx=8)
             adm = is_admin()
             ttk.Label(head, text="● Администратор" if adm else "● Без прав администратора",
-                      foreground=OKC if adm else WARNC, background=BG).pack(side="right")
+                      foreground=P["OK"] if adm else P["WARN"], background=P["BG"]).pack(side="right", padx=(0, 12))
+            ttk.Button(head, text="🌓 Тема", command=self._toggle_theme).pack(side="right")
 
             self.nb = ttk.Notebook(self)
             self.nb.pack(fill="both", expand=True, padx=12, pady=(0, 8))
@@ -2029,15 +2403,15 @@ def run_gui():
             bar = ttk.Frame(self, style="Card.TFrame", padding=(12, 6))
             bar.pack(fill="x", side="bottom")
             self.status_var = tk.StringVar(value="Готово к работе.")
-            ttk.Label(bar, textvariable=self.status_var, background=CARD, foreground=MUT).pack(side="left")
+            ttk.Label(bar, textvariable=self.status_var, background=P["CARD"], foreground=P["MUT"]).pack(side="left")
 
         def _build_diag_tab(self):
+            P = self.P
             tab = ttk.Frame(self.nb, padding=12)
             self.nb.add(tab, text="  🔍 Диагностика  ")
             row = ttk.Frame(tab)
             row.pack(fill="x", pady=(0, 8))
-            self.btn_check = ttk.Button(row, text="Проверить выбранные", style="Accent.TButton",
-                                        command=self.run_all_checks)
+            self.btn_check = ttk.Button(row, text="Проверить выбранные", style="Accent.TButton", command=self.run_all_checks)
             self.btn_check.pack(side="left", padx=(0, 6))
             self.btn_fix = ttk.Button(row, text="Исправить выбранное", command=self.run_fixes)
             self.btn_fix.pack(side="left", padx=6)
@@ -2063,20 +2437,20 @@ def run_gui():
                 self.tv.insert("", "end", iid=key,
                                values=("☑", title, "да" if fix else "—", "—", "", "не проверялось"),
                                tags=("unknown", "odd" if i % 2 else "even"))
-            for s, c in STATUS_COLOR.items():
+            for s, c in (("ok", P["OK"]), ("warn", P["WARN"]), ("error", P["ERR"]), ("unknown", P["MUT"])):
                 self.tv.tag_configure(s, foreground=c)
-            self.tv.tag_configure("odd", background=CARD)
-            self.tv.tag_configure("even", background="#222531")
+            self.tv.tag_configure("odd", background=P["CARD"])
+            self.tv.tag_configure("even", background=P["ODD"])
             self.tv.bind("<Button-1>", self._toggle_click)
             self.overall = ttk.Progressbar(tab, maximum=100)
             self.overall.pack(fill="x", pady=(8, 0))
 
         def _build_tweaks_tab(self):
+            P = self.P
             tab = ttk.Frame(self.nb, padding=12)
             self.nb.add(tab, text="  ⚡ Ускорение  ")
-            ttk.Label(tab, text="Обратимые твики производительности: «Применить» включает выбранные, "
-                                "«Вернуть» возвращает как было. Описание — под списком.",
-                      style="Mut.TLabel").pack(anchor="w", pady=(0, 8))
+            ttk.Label(tab, text="Обратимые твики. «Применить» включает выбранные (с замером до/после), "
+                                "«Вернуть» возвращает как было.", style="Mut.TLabel").pack(anchor="w", pady=(0, 8))
             row = ttk.Frame(tab)
             row.pack(fill="x", pady=(0, 8))
             ttk.Button(row, text="Обновить состояния",
@@ -2105,11 +2479,11 @@ def run_gui():
             for t in TWEAKS:
                 note = "нужен админ" if t["key"] in ("widgets", "deliveryopt") else ""
                 self.tw.insert("", "end", iid=t["key"], values=("☑", t["title"], "?", note), tags=("off",))
-            self.tw.tag_configure("on", foreground=OKC)
-            self.tw.tag_configure("off", foreground=MUT)
+            self.tw.tag_configure("on", foreground=P["OK"])
+            self.tw.tag_configure("off", foreground=P["MUT"])
             self.tw.bind("<Button-1>", self._toggle_click)
             self.tw.bind("<<TreeviewSelect>>", self._tweak_desc)
-            self.desc = tk.Text(tab, height=4, bg=CARD, fg=MUT, insertbackground=FG,
+            self.desc = tk.Text(tab, height=4, bg=P["CARD"], fg=P["MUT"], insertbackground=P["FG"],
                                 relief="flat", font=("Segoe UI", 10), wrap="word", padx=12, pady=10)
             self.desc.pack(fill="x", pady=(8, 0))
             self.desc.insert("end", "Выберите параметр, чтобы увидеть описание и способ отката.")
@@ -2118,18 +2492,16 @@ def run_gui():
         def _build_monitor_tab(self):
             tab = ttk.Frame(self.nb, padding=12)
             self.nb.add(tab, text="  📈 Монитор фризов  ")
-            ttk.Label(tab, text="Ловит подвисания в реальном времени и пишет CSV со снимком системы "
-                                "(ЦП, ОЗУ, диск, активное окно, топ-процессы).",
+            ttk.Label(tab, text="Ловит подвисания и пишет CSV (ЦП, ОЗУ, диск, активное окно, топ-процессы). "
+                                "Фоновый режим без окна: Win11Fix.exe --tray 60",
                       style="Mut.TLabel").pack(anchor="w", pady=(0, 12))
             row = ttk.Frame(tab)
             row.pack(fill="x", pady=(0, 16))
-            self.btn_mon = ttk.Button(row, text="▶  Запустить монитор", style="Accent.TButton",
-                                      command=self.toggle_monitor)
+            self.btn_mon = ttk.Button(row, text="▶  Запустить монитор", style="Accent.TButton", command=self.toggle_monitor)
             self.btn_mon.pack(side="left")
             ttk.Label(row, text="Порог, с:", style="Mut.TLabel").pack(side="left", padx=(16, 6))
-            self.thresh_var = tk.StringVar(value="0.5")
-            ttk.Spinbox(row, from_=0.2, to=5.0, increment=0.1, width=6,
-                        textvariable=self.thresh_var).pack(side="left")
+            self.thresh_var = tk.StringVar(value=str(self.settings.get("threshold", 0.5)))
+            ttk.Spinbox(row, from_=0.2, to=5.0, increment=0.1, width=6, textvariable=self.thresh_var).pack(side="left")
             stats = ttk.Frame(tab)
             stats.pack(fill="x", pady=8)
             for i, (cap, attr) in enumerate((("Подвисаний", "m_count"), ("Максимум", "m_max"), ("Суммарно", "m_total"))):
@@ -2141,19 +2513,20 @@ def run_gui():
                 setattr(self, attr, lbl)
             self.m_max.configure(text="0.00 с")
             self.m_total.configure(text="0.0 с")
-            ttk.Label(tab, text="Оставьте монитор работать до следующего подвисания, затем откройте вкладку "
-                                "«Диагностика» и сверьте отметки времени из stalls.csv с журналом событий.\n"
-                                "Файл CSV и лог — кнопка «Открыть папку логов» на вкладке «Журнал».",
+            ttk.Label(tab, text="Оставьте монитор работать до следующего подвисания, затем сверьте отметки "
+                                "stalls.csv с журналом событий. CSV/лог/отчёт — вкладка «Журнал».",
                       style="Mut.TLabel", justify="left").pack(anchor="w", pady=(12, 0))
 
         def _build_log_tab(self):
+            P = self.P
             tab = ttk.Frame(self.nb, padding=12)
             self.nb.add(tab, text="  📜 Журнал  ")
             row = ttk.Frame(tab)
             row.pack(fill="x", pady=(0, 8))
             ttk.Button(row, text="Открыть папку логов", command=self._open_logs).pack(side="left")
+            ttk.Button(row, text="Экспорт HTML-отчёта", style="Accent.TButton", command=self._export_report).pack(side="left", padx=6)
             ttk.Button(row, text="Очистить окно", command=self._clear_log).pack(side="left", padx=6)
-            self.log_widget = scrolledtext.ScrolledText(tab, bg=CARD, fg=FG, insertbackground=FG,
+            self.log_widget = scrolledtext.ScrolledText(tab, bg=P["CARD"], fg=P["FG"], insertbackground=P["FG"],
                                                         relief="flat", font=("Consolas", 9),
                                                         wrap="word", state="disabled", padx=10, pady=8)
             self.log_widget.pack(fill="both", expand=True)
@@ -2178,6 +2551,15 @@ def run_gui():
         def _selected(self, tv):
             return [i for i in tv.get_children() if tv.item(i, "values")[0] == "☑"]
 
+        def _apply_saved_selections(self):
+            for tv, key in ((self.tv, "checks"), (self.tw, "tweaks")):
+                saved = self.settings.get(key)
+                if isinstance(saved, list):
+                    for iid in tv.get_children():
+                        v = list(tv.item(iid, "values"))
+                        v[0] = "☑" if iid in saved else "☐"
+                        tv.item(iid, values=v)
+
         def _tweak_desc(self, _e=None):
             sel = self.tw.selection()
             if not sel:
@@ -2200,12 +2582,30 @@ def run_gui():
             self.log_widget.delete("1.0", "end")
             self.log_widget.configure(state="disabled")
 
+        def _export_report(self):
+            results = []
+            for k, t, _c, _f in CHECKS:
+                s, txt = self.last_results.get(k, ("unknown", "не проверялось"))
+                results.append((k, t, s, txt))
+            tw = [(t["key"], t["title"], self.tweak_state.get(t["key"])) for t in TWEAKS]
+            perf = {"before": self.settings.get("perf_before"), "after": self.settings.get("perf_after")}
+            try:
+                path = export_html_report(results, tw, read_stalls_csv(), perf=perf)
+                self._log("HTML-отчёт: " + path)
+                try:
+                    os.startfile(path)
+                except Exception:
+                    pass
+            except Exception as e:
+                self._log(f"Ошибка отчёта: {e}")
+
         def toggle_monitor(self):
             if self.monitor is None:
                 try:
                     th = float(self.thresh_var.get())
                 except ValueError:
                     th = 0.5
+                self.settings["threshold"] = th
                 self.monitor = StallMonitor(threshold=th, log=self._log)
                 self.monitor.start()
                 self.btn_mon.configure(text="⏹  Остановить монитор")
@@ -2248,6 +2648,7 @@ def run_gui():
                         status, text = fn(progress=self._progress_cb(key, i, n), cancel=self.cancel_event)
                     except Exception as e:
                         status, text = "unknown", f"Ошибка: {e}"
+                    self.last_results[key] = (status, text)
                     self._ui("status", key, status, text)
                     self._log(f"  → {STATUS_LABELS.get(status, ('?',))[0]}: {text}")
                     if status in ("warn", "error"):
@@ -2257,27 +2658,84 @@ def run_gui():
                 self._ui("busy", False)
                 self._ui("bar", f"Проверка завершена. Найдено проблем: {problems}.")
 
+        # ---------- исправления + авто-точка восстановления ----------
+        def _confirm_fixes(self, selected):
+            P = self.P
+            dlg = tk.Toplevel(self)
+            dlg.title("Подтверждение")
+            dlg.configure(bg=P["BG"])
+            dlg.transient(self)
+            dlg.grab_set()
+            dlg.resizable(False, False)
+            ttk.Label(dlg, text="Будут выполнены:").pack(anchor="w", padx=16, pady=(14, 4))
+            txt = tk.Text(dlg, height=min(10, len(selected) + 1), width=72, bg=P["CARD"], fg=P["FG"],
+                          relief="flat", font=("Segoe UI", 10), padx=8, pady=6)
+            txt.pack(padx=16)
+            txt.insert("end", "\n".join("• " + t for _, t, _ in selected))
+            txt.configure(state="disabled")
+            ttk.Label(dlg, text="Сеть/питание/HAGS требуют перезагрузки; DISM+SFC и скан Defender — долго.",
+                      style="Mut.TLabel").pack(anchor="w", padx=16, pady=6)
+            rp = tk.BooleanVar(value=bool(self.settings.get("auto_restore", True)))
+            tk.Checkbutton(dlg, text="Создать точку восстановления перед исправлениями", variable=rp,
+                           bg=P["BG"], fg=P["FG"], selectcolor=P["CARD2"],
+                           activebackground=P["BG"], activeforeground=P["FG"],
+                           font=("Segoe UI", 10)).pack(anchor="w", padx=16, pady=(0, 8))
+            result = {"ok": False, "rp": False}
+
+            def _ok():
+                result["ok"] = True
+                result["rp"] = rp.get()
+                dlg.destroy()
+
+            def _cancel():
+                dlg.destroy()
+
+            bf = ttk.Frame(dlg)
+            bf.pack(fill="x", padx=16, pady=(0, 14))
+            ttk.Button(bf, text="Продолжить", style="Accent.TButton", command=_ok).pack(side="right", padx=(6, 0))
+            ttk.Button(bf, text="Отмена", command=_cancel).pack(side="right")
+            dlg.protocol("WM_DELETE_WINDOW", _cancel)
+            dlg.update_idletasks()
+            x = self.winfo_x() + (self.winfo_width() - dlg.winfo_width()) // 2
+            y = self.winfo_y() + (self.winfo_height() - dlg.winfo_height()) // 2
+            dlg.geometry(f"+{max(0, x)}+{max(0, y)}")
+            self.wait_window(dlg)
+            self.settings["auto_restore"] = result["rp"]
+            return result["ok"], result["rp"]
+
         def run_fixes(self):
             keys = self._selected(self.tv)
             selected = [(k, t, f) for k, t, _c, f in CHECKS if k in keys and f]
             if not selected:
                 messagebox.showinfo("Нечего исправлять", "У отмеченных пунктов нет автоисправления.")
                 return
-            warn = ("\n\nВНИМАНИЕ: «Сеть» сбрасывает Winsock/IP, «Файловая система» планирует chkdsk, "
-                    "HAGS/питание требуют перезагрузки; «Системные файлы» — DISM+SFC (долго); "
-                    "«Вирусы» — сканирование Defender (5–15 мин). Сначала создайте точку восстановления!")
-            if not messagebox.askyesno("Подтверждение", "Будут выполнены:\n\n" +
-                                       "\n".join(f"• {t}" for _, t, _ in selected) + warn + "\n\nПродолжить?"):
+            ok, make_rp = self._confirm_fixes(selected)
+            if not ok:
                 return
             self.cancel_event.clear()
             self._ui("busy", True)
             self._ui("overall", 0)
-            threading.Thread(target=self._fix_worker, args=(selected,), daemon=True).start()
+            threading.Thread(target=self._fix_worker, args=(selected, make_rp), daemon=True).start()
 
-        def _fix_worker(self, selected):
-            n = len(selected)
+        def _fix_worker(self, selected, make_rp):
+            n = len(selected) + (1 if make_rp else 0)
+            idx = 0
             try:
-                for i, (key, title, fn) in enumerate(selected, start=1):
+                if make_rp:
+                    idx = 1
+                    self._ui("bar", "Создание точки восстановления...")
+                    self._log("Создание точки восстановления перед исправлениями...")
+
+                    def rp_cb(p, note=""):
+                        self._ui("overall", p / n)
+                        self._ui("bar", f"Точка восстановления: {p:.0f}%")
+
+                    try:
+                        msg = fix_restore(progress=rp_cb, cancel=self.cancel_event)
+                    except Exception as e:
+                        msg = f"Ошибка: {e}"
+                    self._log("  → " + msg)
+                for i, (key, title, fn) in enumerate(selected, start=idx + 1):
                     if self.cancel_event.is_set():
                         self._log("Исправления отменены.")
                         break
@@ -2295,7 +2753,7 @@ def run_gui():
                 self._ui("busy", False)
                 self._ui("bar", "Исправления выполнены. Некоторые требуют перезагрузки.")
 
-        # ---------- твики ----------
+        # ---------- твики + замер до/после ----------
         def _refresh_tweaks_worker(self):
             self._log("Обновление состояний твиков...")
             try:
@@ -2312,7 +2770,7 @@ def run_gui():
             titles = [t["title"] for t in TWEAKS if t["key"] in keys]
             verb = "Вернуть к значениям по умолчанию" if revert else "Применить"
             if not messagebox.askyesno("Подтверждение", f"{verb}:\n\n" + "\n".join("• " + t for t in titles) +
-                                       "\n\nПродолжить?"):
+                                       "\n\nБудет выполнен замер «до/после». Продолжить?"):
                 return
             self.cancel_event.clear()
             self._ui("busy", True)
@@ -2320,35 +2778,84 @@ def run_gui():
 
         def _tweaks_worker(self, keys, revert):
             try:
+                self._log("Замер «до»: загрузка и DPC...")
+                before = perf_snapshot()
+                self.settings["perf_before"] = before
+                save_settings(self.settings)
+
                 def cb(pct, note=""):
                     self._ui("overall", pct)
                     self._ui("bar", note)
+
                 res = apply_tweaks(keys, revert=revert, progress=cb, cancel=self.cancel_event)
                 for key, ok in res:
                     t = next(x for x in TWEAKS if x["key"] == key)
                     self._log(f"Твик «{t['title']}»: {'OK' if ok else 'не удалось'}")
                 self._refresh_tweaks_worker()
+                self._log("Замер «после» (время загрузки обновится после следующей перезагрузки)...")
+                after = perf_snapshot()
+                self.settings["perf_after"] = after
+                save_settings(self.settings)
+                b, a = before.get("dpc_pct"), after.get("dpc_pct")
+                if b is not None and a is not None:
+                    self._log(f"DPC до/после: {b}% → {a}%")
             finally:
                 self._ui("busy", False)
-                self._ui("bar", "Твики обработаны. Часть эффектов видна после перезагрузки/перезапуска Explorer.")
+                self._ui("bar", "Твики обработаны. Эффект — в HTML-отчёте (вкладка «Журнал»).")
 
-        def _on_close(self):
+        # ---------- закрытие с сохранением настроек ----------
+        def _save_and_close(self):
+            self.settings["checks"] = self._selected(self.tv)
+            self.settings["tweaks"] = self._selected(self.tw)
+            try:
+                self.settings["threshold"] = float(self.thresh_var.get())
+            except (ValueError, AttributeError):
+                pass
+            save_settings(self.settings)
             if self.monitor:
                 self.monitor.stop()
             self.destroy()
 
+        def _on_close(self):
+            self._save_and_close()
+
     App().mainloop()
-    
-# ---------- ТОЧКА ВХОДА ----------
+
+
+# ---------- ТОЧКА ВХОДА v1.5 ----------
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="CHECK_WIN — диагpностика Windows 11 и поиск причин подвисаний")
-    parser.add_argument("--cli", action="store_true", help="Проверки в консоли, без GUI (код возврата = число проблем)")
-    parser.add_argument("--monitor", type=float, default=0, metavar="МИНУТ",
-                        help="Монитор подвисаний N минут (без GUI), CSV в каталоге логов")
-    parser.add_argument("--threshold", type=float, default=0.5, help="Порог подвисания, с (по умолчанию 0.5)")
+    parser = argparse.ArgumentParser(description="CHECK_WIN — диагностика Windows 11 и поиск причин подвисаний")
+    parser.add_argument("--cli", action="store_true", help="Проверки в консоли (код возврата = число проблем)")
+    parser.add_argument("--monitor", type=float, default=0, metavar="МИНУТ", help="Монитор подвисаний N минут (консоль)")
+    parser.add_argument("--threshold", type=float, default=0.5, help="Порог подвисания, с")
+    parser.add_argument("--tray", type=float, default=None, metavar="МИНУТ",
+                        help="Монитор в трее N минут (0 = бессрочно; нужны pystray+Pillow, иначе консоль)")
+    parser.add_argument("--report", action="store_true", help="Прогнать проверки и собрать HTML-отчёт")
     parser.add_argument("--version", action="version", version=APP_VERSION)
     args = parser.parse_args(argv)
+    if args.tray is not None:
+        return run_tray(args.tray, args.threshold)
+    if args.report:
+        results = []
+        for key, title, fn, _fix in CHECKS:
+            try:
+                s, t = fn()
+            except Exception as e:
+                s, t = "unknown", f"Ошибка: {e}"
+            results.append((key, title, s, t))
+            print(f"[{s:7}] {title}: {t}", flush=True)
+        tw = []
+        try:
+            states = dict(tweaks_status())
+            tw = [(t["key"], t["title"], states.get(t["key"])) for t in TWEAKS]
+        except Exception:
+            pass
+        st = load_settings()
+        path = export_html_report(results, tw, read_stalls_csv(),
+                                  perf={"before": st.get("perf_before"), "after": st.get("perf_after")})
+        print("HTML-отчёт:", path)
+        return sum(1 for _, _, s, _ in results if s in ("warn", "error"))
     if args.cli or args.monitor > 0:
         return run_cli(args.monitor, args.threshold)
     if not IS_WIN:

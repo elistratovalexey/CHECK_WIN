@@ -34,8 +34,9 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-          pip install pyinstaller-versionfile  # <-- Устанавливаем пакет для версии
-
+          pip install -r requirements-extra.txt
+          pip install pyinstaller-versionfile
+          
       - name: Generate version_info.txt (Python)
         shell: pwsh
         run: |
@@ -54,8 +55,14 @@ jobs:
 
       - name: Build EXE with PyInstaller
         shell: pwsh
-        run: pyinstaller --onefile --windowed --uac-admin --name Win11Fix --version-file version_info.txt diagnostic.py
-
+        run: |
+          pyinstaller --onefile --windowed --uac-admin --name Win11Fix `
+            --version-file version_info.txt `
+            --collect-all sv_ttk `
+            --hidden-import pystray `
+            --hidden-import pystray._win32 `
+            --hidden-import PIL `
+            diagnostic.py
 
       # ---------- ПОДПИСЬ (самоподписанный сертификат) ----------
       - name: Decode and Import Certificate
