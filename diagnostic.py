@@ -45,7 +45,7 @@ try:
 except ImportError:
     psutil = None
 
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.6.0"
 IS_WIN = os.name == "nt"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -2211,6 +2211,137 @@ def run_tray(minutes=60.0, threshold=0.5):
     mon.stop()
     return mon.stats["stalls"]
 
+# =====================================================================
+# НОВОЕ В 1.6.0: вкладка «Деинсталляция» — выборочное удаление программ
+# =====================================================================
+
+_APPS_UNINSTALL_PS = (
+    "$keys='HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',"
+    "'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',"
+    "'HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'; "
+    "$apps=@(Get-ItemProperty $keys -EA SilentlyContinue | Where-Object { "
+    "$_.DisplayName -and (-not $_.SystemComponent) -and (-not $_.NoRemove) -and (-not $_.ParentKeyName) "
+    "-and ($_.UninstallString -or $_.QuietUninstallString) } | "
+    "Select-Object DisplayName,DisplayVersion,Publisher,InstallDate,EstimatedSize,WindowsInstaller,"
+    "@{n='Key';e={$_.PSChildName}},UninstallString,QuietUninstallString); "
+    "ConvertTo-Json -InputObject $apps -Compress -Depth 3")
+
+_GUID_RE = re.compile(r"^\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}$")
+
+def _parse_uninstall_string(s):
+    """'\"C:\\path with spaces\\uninst.exe\" /args' -> (exe, args). Понимает и путь без кавычек."""
+    s = str(s or "").strip()
+    if not s:
+        return None
+    if s.startswith('"'):
+        end = s.find('"', 1)
+        return (s[1:end], s[end + 1:].strip()) if end > 1 else None
+    m = re.match(r"^(.*?\.exe)\b(.*)$", s, re.IGNORECASE)
+    if m:
+        return m.group(1).strip(), m.group(2).strip()
+    parts = s.split(None, 1)
+    return (parts[0], parts[1] if len(parts) > 1 else "") if parts else None
+
+def _uninstall_command(app):
+    """Возвращает (команда, тип). MSI -> msiexec /x /passive; EXE -> штатная команда (интерактив)."""
+    key = str(app.get("Key") or "")
+    if str(app.get("WindowsInstaller") or "") in ("1", "True") and _GUID_RE.match(key):
+        return ["msiexec.exe", "/x", key, "/passive", "/norestart"], "MSI (тихо)"
+    quiet = str(app.get("QuietUninstallString") or "").strip()
+    raw = quiet or str(app.get("UninstallString") or "").strip()
+    if not raw:
+        return None, "нет данных"
+    parsed = _parse_uninstall_string(raw)
+    if not parsed:
+        return None, "не разобрана команда"
+    exe, args = parsed
+    if "msiexec" in exe.lower():
+        m = re.search(r"\{[0-9A-Fa-f\-]{36}\}", args)
+        if m:
+            return ["msiexec.exe", "/x", m.group(0), "/passive", "/norestart"], "MSI (тихо)"
+        return None, "MSI без GUID"
+    cmd = '"' + exe + '"' + ((" " + args) if args else "")
+    return cmd, ("тихая" if quiet else "интерактивная")
+
+def list_uninstallable(progress=None):
+    """Список удаляемых программ (без системных компонентов), с готовой командой удаления."""
+    _report(progress, 20, "чтение списка программ")
+    data = ps_json(_APPS_UNINSTALL_PS, timeout=180)
+    _report(progress, 80, "обработка")
+    seen, out = set(), []
+    for a in as_list(data):
+        if not isinstance(a, dict):
+            continue
+        name = str(a.get("DisplayName") or "").strip()
+        if not name:
+            continue
+        k = (name.lower(), str(a.get("DisplayVersion") or ""))
+        if k in seen:
+            continue
+        seen.add(k)
+        item = dict(a)
+        item["name"] = name
+        item["version"] = str(a.get("DisplayVersion") or "")
+        item["publisher"] = str(a.get("Publisher") or "")
+        item["cmd"], item["kind"] = _uninstall_command(a)
+        size = a.get("EstimatedSize")
+        item["size_mb"] = round(size / 1024.0, 1) if isinstance(size, (int, float)) and size > 0 else None
+        out.append(item)
+    out.sort(key=lambda x: x["name"].lower())
+    _report(progress, 100)
+    return out
+
+def _run_uninstaller(cmd, timeout=900):
+    """Запускает деинсталлятор и ждёт. По таймауту НЕ убивает процесс (можно повредить установку)."""
+    try:
+        p = subprocess.Popen(cmd, creationflags=CREATE_NO_WINDOW if IS_WIN else 0)
+    except Exception as e:
+        logger.info("uninstall spawn error: %s", e)
+        return -1
+    t0 = time.monotonic()
+    while p.poll() is None:
+        if time.monotonic() - t0 > timeout:
+            return -2
+        time.sleep(1)
+    return p.returncode
+
+def uninstall_apps(apps, progress=None, cancel=None, make_rp=False):
+    """Последовательное удаление. Отмена останавливает очередь; текущий деинсталлятор дорабатывает сам."""
+    results = []
+    n = len(apps) + (1 if make_rp else 0)
+    idx = 0
+    if make_rp:
+        idx = 1
+        _report(progress, 0, "точка восстановления")
+        try:
+            fix_restore(progress=lambda p, note="": _report(progress, p / max(1, n), "точка восстановления"))
+        except Exception as e:
+            logger.info("uninstall: restore point failed: %s", e)
+    for i, app in enumerate(apps, start=idx + 1):
+        name = app.get("name") or app.get("DisplayName") or "?"
+        if cancel is not None and cancel.is_set():
+            results.append((name, False, "отменено (очередь остановлена)"))
+            break
+        cmd, kind = app.get("cmd"), app.get("kind") or ""
+        if cmd is None:
+            cmd, kind = _uninstall_command(app)
+        if cmd is None:
+            results.append((name, False, "нет команды деинсталляции"))
+            continue
+        _report(progress, (i - 1) * 100.0 / max(1, n), f"деинсталляция ({kind}): {name}")
+        rc = _run_uninstaller(cmd)
+        if rc == 0:
+            results.append((name, True, "OK"))
+        elif rc == 3010:
+            results.append((name, True, "OK, требуется перезагрузка"))
+        elif rc == -2:
+            results.append((name, False, "таймаут — завершите деинсталлятор вручную"))
+        else:
+            results.append((name, False, f"код возврата {rc}"))
+        logger.info("uninstall %s rc=%s", name, rc)
+    _report(progress, 100)
+    return results
+
 # ---------- РЕЕСТР ПРОВЕРОК ----------
 
 CHECKS = [
@@ -2369,6 +2500,11 @@ def run_gui():
             st.configure("Accent.TButton", background=P["ACC"], foreground="#ffffff")
             st.map("Accent.TButton", background=[("active", P["SEL"]), ("disabled", P["CARD"])],
                    foreground=[("disabled", P["MUT"])])
+            st.configure("Danger.TButton", background=P["ERR"], foreground="#ffffff")
+            st.map("Danger.TButton", background=[("active", P["SEL"]), ("disabled", P["CARD"])],
+                   foreground=[("disabled", P["MUT"])])
+            st.configure("TEntry", fieldbackground=P["CARD2"], foreground=P["FG"],
+                         insertcolor=P["FG"], borderwidth=0)
             st.configure("TNotebook", background=P["BG"], borderwidth=0, tabmargins=(8, 6, 8, 0))
             st.configure("TNotebook.Tab", background=P["CARD"], foreground=P["MUT"], padding=(20, 10),
                          font=("Segoe UI Semibold", 10))
@@ -2446,13 +2582,15 @@ def run_gui():
                             v = list(self.tw.item(key, "values"))
                             v[2] = "включено" if on else ("выключено" if on is False else "?")
                             self.tw.item(key, values=v, tags=("on" if on else "off",))
+                    elif k == "apps":
+                        self._rebuild_app_rows()
                     elif k == "overall":
                         self.overall.configure(value=it[1])
                     elif k == "bar":
                         self.status_var.set(it[1])
                     elif k == "busy":
-                        state = "disabled" if it[1] else "normal"
-                        for b in (self.btn_check, self.btn_fix, self.btn_apply, self.btn_revert):
+                        for b in (self.btn_check, self.btn_fix, self.btn_apply, self.btn_revert,
+                                  self.btn_uninstall, self.btn_apps_refresh):
                             b.configure(state=state)
                         self.btn_cancel.configure(state="normal" if it[1] else "disabled")
             except queue.Empty:
@@ -2485,6 +2623,7 @@ def run_gui():
             self.nb.pack(fill="both", expand=True, padx=12, pady=(0, 8))
             self._build_diag_tab()
             self._build_tweaks_tab()
+            self._build_uninstall_tab()
             self._build_monitor_tab()
             self._build_log_tab()
 
@@ -2619,6 +2758,167 @@ def run_gui():
                                                         wrap="word", state="disabled", padx=10, pady=8)
             self.log_widget.pack(fill="both", expand=True)
 
+        # ---------- вкладка «Деинсталляция» ----------
+        def _build_uninstall_tab(self):
+            P = self.P
+            self.apps_cache = []
+            self._app_sort = ("name", False)
+            tab = ttk.Frame(self.nb, padding=12)
+            self.nb.add(tab, text="  🗑 Деинсталляция  ")
+            top = ttk.Frame(tab)
+            top.pack(fill="x", pady=(0, 8))
+            self.btn_apps_refresh = ttk.Button(top, text="Обновить список",
+                                               command=lambda: threading.Thread(target=self._refresh_apps_worker, daemon=True).start())
+            self.btn_apps_refresh.pack(side="left")
+            self.btn_uninstall = ttk.Button(top, text="Деинсталлировать выбранные", style="Danger.TButton",
+                                            command=self.run_uninstall)
+            self.btn_uninstall.pack(side="left", padx=6)
+            ttk.Button(top, text="Выбрать все", command=lambda: self._sel_all(self.uv, True)).pack(side="left", padx=(16, 2))
+            ttk.Button(top, text="Снять все", command=lambda: self._sel_all(self.uv, False)).pack(side="left", padx=2)
+            ttk.Label(top, text="Поиск:", style="Mut.TLabel").pack(side="left", padx=(16, 6))
+            self.app_search = tk.StringVar()
+            ttk.Entry(top, textvariable=self.app_search, width=24).pack(side="left")
+            self.app_search.trace_add("write", self._apply_app_filter)
+            self.apps_count = ttk.Label(top, text="0 программ", style="Mut.TLabel")
+            self.apps_count.pack(side="right")
+
+            wrap = ttk.Frame(tab, style="Card.TFrame")
+            wrap.pack(fill="both", expand=True)
+            cols = ("sel", "name", "version", "publisher", "size", "kind")
+            self.uv = ttk.Treeview(wrap, columns=cols, show="headings", selectmode="extended")
+            for c, t, w, a in (("sel", "✓", 40, "center"), ("name", "Программа", 340, "w"),
+                               ("version", "Версия", 110, "w"), ("publisher", "Издатель", 200, "w"),
+                               ("size", "Размер", 90, "e"), ("kind", "Тип", 130, "w")):
+                self.uv.heading(c, text=t, command=lambda cc=c: self._sort_apps(cc))
+                self.uv.column(c, width=w, anchor=a, stretch=(c == "name"))
+            vsb = ttk.Scrollbar(wrap, orient="vertical", command=self.uv.yview)
+            self.uv.configure(yscrollcommand=vsb.set)
+            vsb.pack(side="right", fill="y")
+            self.uv.pack(fill="both", expand=True)
+            self.uv.bind("<Button-1>", self._toggle_click)
+            self.uv.tag_configure("odd", background=P["CARD"])
+            self.uv.tag_configure("even", background=P["ODD"])
+            self.uv.tag_configure("nopub", foreground=P["WARN"])
+            ttk.Label(tab, text="MSI удаляются в тихом режиме с индикатором; для EXE откроется штатный деинсталлятор — "
+                                "завершите его вручную. Не удаляйте библиотеки VC++ и драйверы, если не уверены. "
+                                "Перед удалением создаётся точка восстановления. Отмена останавливает очередь.",
+                      style="Mut.TLabel", wraplength=980, justify="left").pack(anchor="w", pady=(8, 0))
+            threading.Thread(target=self._refresh_apps_worker, daemon=True).start()
+
+        def _refresh_apps_worker(self):
+            self._log("Чтение списка установленных программ...")
+            try:
+                apps = list_uninstallable()
+                for i, a in enumerate(apps):
+                    a["_iid"] = "app%d" % i
+                self.apps_cache = apps
+                self._ui("apps", None)
+                self._log(f"Найдено удаляемых программ: {len(apps)}")
+            except Exception as e:
+                self._log(f"Ошибка списка программ: {e}")
+
+        def _rebuild_app_rows(self):
+            checked = {i for i in self.uv.get_children() if self.uv.item(i, "values")[0] == "☑"}
+            self.uv.delete(*self.uv.get_children())
+            for i, a in enumerate(self.apps_cache):
+                iid = a["_iid"]
+                vals = ("☑" if iid in checked else "☐", a["name"], a.get("version", ""),
+                        a.get("publisher") or "—",
+                        (f"{a['size_mb']:.0f} МБ" if a.get("size_mb") else "—"), a.get("kind", ""))
+                tags = ("nopub",) if not a.get("publisher") else ("odd" if i % 2 else "even",)
+                self.uv.insert("", "end", iid=iid, values=vals, tags=tags)
+            self._apply_app_filter()
+
+        def _apply_app_filter(self, *_):
+            q = self.app_search.get().strip().lower()
+            visible = 0
+            for a in self.apps_cache:
+                iid = a["_iid"]
+                hit = (not q) or q in a["name"].lower() or q in (a.get("publisher") or "").lower()
+                if hit:
+                    self.uv.reattach(iid, "", "end")
+                    visible += 1
+                else:
+                    self.uv.detach(iid)
+            self.apps_count.configure(text=f"{visible}/{len(self.apps_cache)} программ")
+
+        def _sort_apps(self, col):
+            key, rev = self._app_sort
+            rev = not rev if key == col else False
+            self._app_sort = (col, rev)
+            fields = {"name": "name", "version": "version", "publisher": "publisher",
+                      "size": "size_mb", "kind": "kind"}
+            f = fields.get(col, "name")
+            self.apps_cache.sort(key=lambda a: (a.get(f) is None, a.get(f) or ""), reverse=rev)
+            self._rebuild_app_rows()
+
+        def _confirm_uninstall(self, selected):
+            P = self.P
+            dlg = tk.Toplevel(self)
+            dlg.title("Подтверждение удаления")
+            dlg.configure(bg=P["BG"])
+            dlg.transient(self); dlg.grab_set(); dlg.resizable(False, False)
+            ttk.Label(dlg, text="Будут УДАЛЕНЫ программы:").pack(anchor="w", padx=16, pady=(14, 4))
+            txt = tk.Text(dlg, height=min(12, len(selected) + 1), width=76, bg=P["CARD"], fg=P["FG"],
+                          relief="flat", font=("Segoe UI", 10), padx=8, pady=6)
+            txt.pack(padx=16)
+            txt.insert("end", "\n".join(f"• {a['name']} {a.get('version', '')}" for a in selected))
+            txt.configure(state="disabled")
+            ttk.Label(dlg, text="Удаление необратимо. Не удаляйте библиотеки VC++/драйверы, если не уверены.\n"
+                                "Для EXE-программ откроется штатный деинсталлятор — завершите его вручную.",
+                      style="Mut.TLabel", justify="left").pack(anchor="w", padx=16, pady=6)
+            rp = tk.BooleanVar(value=True)
+            tk.Checkbutton(dlg, text="Создать точку восстановления перед удалением", variable=rp,
+                           bg=P["BG"], fg=P["FG"], selectcolor=P["CARD2"],
+                           activebackground=P["BG"], activeforeground=P["FG"],
+                           font=("Segoe UI", 10)).pack(anchor="w", padx=16, pady=(0, 8))
+            result = {"ok": False, "rp": True}
+
+            def _ok():
+                result["ok"] = True; result["rp"] = rp.get(); dlg.destroy()
+
+            def _cancel():
+                dlg.destroy()
+
+            bf = ttk.Frame(dlg)
+            bf.pack(fill="x", padx=16, pady=(0, 14))
+            ttk.Button(bf, text="Удалить", style="Danger.TButton", command=_ok).pack(side="right", padx=(6, 0))
+            ttk.Button(bf, text="Отмена", command=_cancel).pack(side="right")
+            dlg.protocol("WM_DELETE_WINDOW", _cancel)
+            dlg.update_idletasks()
+            x = self.winfo_x() + (self.winfo_width() - dlg.winfo_width()) // 2
+            y = self.winfo_y() + (self.winfo_height() - dlg.winfo_height()) // 2
+            dlg.geometry(f"+{max(0, x)}+{max(0, y)}")
+            self.wait_window(dlg)
+            return result["ok"], result["rp"]
+
+        def run_uninstall(self):
+            ids = self._selected(self.uv)
+            selected = [a for a in self.apps_cache if a["_iid"] in ids]
+            if not selected:
+                messagebox.showinfo("Нечего удалять", "Отметьте программы галочками.")
+                return
+            ok, make_rp = self._confirm_uninstall(selected)
+            if not ok:
+                return
+            self.cancel_event.clear()
+            self._ui("busy", True)
+            self._ui("overall", 0)
+            threading.Thread(target=self._uninstall_worker, args=(selected, make_rp), daemon=True).start()
+
+        def _uninstall_worker(self, selected, make_rp):
+            try:
+                def cb(pct, note=""):
+                    self._ui("overall", pct)
+                    self._ui("bar", note)
+                res = uninstall_apps(selected, progress=cb, cancel=self.cancel_event, make_rp=make_rp)
+                for name, ok, note in res:
+                    self._log(f"Деинсталляция «{name}»: {note}")
+            finally:
+                self._ui("busy", False)
+                self._ui("bar", "Деинсталляция завершена. Список обновляется...")
+                self._refresh_apps_worker()      
+      
         # ---------- общее ----------
         def _toggle_click(self, event):
             tv = event.widget
