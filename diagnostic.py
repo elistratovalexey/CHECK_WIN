@@ -322,7 +322,14 @@ def check_memory(progress=None, cancel=None):
         status = "warn"
     c = f", коммит {commit_pct:.0f}%" if commit_pct is not None else ""
     _report(progress, 100)
-    return status, f"ОЗУ {ram_pct:.0f}% (свободно {avail_gb:.1f} ГБ){c}, подкачка: {pf_desc}"
+    hog = ""
+    try:
+        h = memory_hogs(1)
+        if h:
+            hog = f"; топ: {h[0]['name']} {h[0]['ram_mb']:.0f} МБ"
+    except Exception:
+        pass
+    return status, f"ОЗУ {ram_pct:.0f}% (свободно {avail_gb:.1f} ГБ){c}, подкачка: {pf_desc}{hog}"
 
 def check_cpu_load(progress=None, cancel=None):
     if psutil is None:
@@ -342,6 +349,11 @@ def check_cpu_load(progress=None, cancel=None):
     rows = []
     for p in procs:
         try:
+            if p.pid in (0, 4):
+                continue
+            nm = (p.info["name"] or "").lower()
+            if nm in ("system idle process", "system", "registry", "memory compression"):
+                continue
             c = p.cpu_percent(None) / ncpu
             rss = p.memory_info().rss
             h = p.num_handles() if IS_WIN and hasattr(p, "num_handles") else 0
@@ -2835,6 +2847,220 @@ def remove_driver_packages(names, progress=None, cancel=None):
     return res
 
 # ===== КОНЕЦ ЧАСТИ 5/7 =====
+# =====================================================================
+# БЛОК v1.8: облегчение памяти, действия по журналу событий
+# =====================================================================
+
+_CRIT_PROCS = {
+    "system", "system idle process", "registry", "memory compression", "smss.exe", "csrss.exe",
+    "wininit.exe", "winlogon.exe", "services.exe", "lsass.exe", "svchost.exe", "dwm.exe",
+    "fontdrvhost.exe", "msmpeng.exe", "securityhealthservice.exe", "explorer.exe",
+    "conhost.exe", "dllhost.exe", "wmiprvse.exe", "spoolsv.exe", "audiodg.exe",
+    "searchindexer.exe", "searchprotocolhost.exe", "searchfilterhost.exe", "ctfmon.exe",
+}
+
+def _is_critical_proc(name):
+    return str(name or "").lower() in _CRIT_PROCS
+
+def memory_hogs(limit=12):
+    """Топ процессов по ОЗУ (без простоя/системных), с флагом критичности."""
+    if psutil is None:
+        return []
+    me = os.getpid()
+    rows = []
+    for p in psutil.process_iter(["pid", "name", "memory_info"]):
+        try:
+            pid = p.info["pid"]
+            if pid in (0, 4):
+                continue
+            name = p.info["name"] or "?"
+            if name.lower() in ("system idle process", "system", "registry", "memory compression"):
+                continue
+            mi = p.info["memory_info"]
+            rss = mi.rss if mi else 0
+            rows.append({"pid": pid, "name": name, "ram_mb": round(rss / 2**20, 1),
+                         "critical": _is_critical_proc(name), "self": pid == me})
+        except Exception:
+            continue
+    rows.sort(key=lambda r: -r["ram_mb"])
+    return rows[:limit]
+
+def trim_working_sets(progress=None, cancel=None):
+    """EmptyWorkingSet по доступным процессам: страницы уходят в pagefile/standby,
+    ОЗУ освобождается сразу. Данные не теряются (как «Empty Working Sets» в RAMMap)."""
+    if not IS_WIN or psutil is None:
+        return 0, 0
+    if DRY_RUN:
+        _dry("память", "освобождение рабочих наборов")
+        return 0, 0
+    before = psutil.virtual_memory().available
+    k32 = ctypes.windll.kernel32
+    psapi = ctypes.windll.psapi
+    n = 0
+    procs = list(psutil.process_iter(["pid"]))
+    for i, p in enumerate(procs):
+        if cancel is not None and cancel.is_set():
+            break
+        _report(progress, 100 * i / max(1, len(procs)), "освобождение ОЗУ")
+        h = None
+        try:
+            pid = p.info["pid"]
+            if pid in (0, 4):
+                continue
+            h = k32.OpenProcess(0x0400 | 0x0100, False, pid)  # QUERY_INFORMATION | SET_QUOTA
+            if h and psapi.EmptyWorkingSet(h):
+                n += 1
+        except Exception:
+            pass
+        finally:
+            if h:
+                try:
+                    k32.CloseHandle(h)
+                except Exception:
+                    pass
+    time.sleep(1.0)
+    freed = max(0, psutil.virtual_memory().available - before)
+    logger.info("trim working sets: %s процессов, освобождено %.0f МБ", n, freed / 2**20)
+    _report(progress, 100)
+    return n, freed
+
+def close_processes(pids, progress=None, cancel=None):
+    """Мягкое закрытие выбранных процессов. Критические системные блокируются."""
+    res = []
+    n = max(1, len(pids))
+    for i, pid in enumerate(pids):
+        if cancel is not None and cancel.is_set():
+            break
+        _report(progress, 100 * i / n, f"завершение PID {pid}")
+        name = "?"
+        try:
+            p = psutil.Process(pid)
+            name = p.name()
+            if _is_critical_proc(name):
+                res.append((pid, name, "системный — пропущен"))
+                continue
+            if DRY_RUN:
+                _dry("память", f"закрытие {name} (PID {pid})")
+                res.append((pid, name, "[проба] будет закрыт"))
+                continue
+            p.terminate()
+            try:
+                p.wait(timeout=8)
+            except psutil.TimeoutExpired:
+                p.kill()
+                p.wait(timeout=5)
+            res.append((pid, name, "закрыт"))
+        except psutil.NoSuchProcess:
+            res.append((pid, name, "уже завершён"))
+        except Exception as e:
+            res.append((pid, name, f"ошибка: {e}"))
+        logger.info("close %s (%s): %s", name, pid, res[-1][2])
+    _report(progress, 100)
+    return res
+
+def fix_memory(progress=None, cancel=None):
+    """Авто-подкачка + реальное освобождение ОЗУ + список пожирателей."""
+    msgs = []
+    _report(progress, 10, "файл подкачки")
+    out = run_ps("$cs=Get-CimInstance Win32_ComputerSystem; "
+                 "if (-not $cs.AutomaticManagedPagefile) { "
+                 "Set-CimInstance -InputObject $cs -Property @{AutomaticManagedPagefile=$true}; 'ENABLED' } "
+                 "else { 'ALREADY' }", timeout=120)
+    if "ENABLED" in out:
+        msgs.append("Авто-подкачка включена (нужна перезагрузка).")
+    if psutil is None:
+        return " ".join(msgs) or "psutil недоступен"
+    vm = psutil.virtual_memory()
+    if vm.percent >= 85:
+        _report(progress, 30, "освобождение ОЗУ")
+        n, freed = trim_working_sets(progress=lambda p, nt="": _report(progress, 30 + p * 0.5, nt),
+                                     cancel=cancel)
+        if n:
+            msgs.append(f"Освобождено {freed / 2**20:.0f} МБ (обработано процессов: {n}).")
+    hogs = memory_hogs(5)
+    if hogs:
+        msgs.append("Топ ОЗУ: " + ", ".join(f"{h['name']} {h['ram_mb']:.0f} МБ" for h in hogs) + ".")
+    after = psutil.virtual_memory()
+    _report(progress, 100)
+    if after.percent >= 95:
+        msgs.append(f"ОЗУ всё ещё {after.percent:.0f}% — закройте тяжёлые процессы на вкладке «Память» "
+                    "или перезагрузите ПК.")
+    else:
+        msgs.append(f"Сейчас ОЗУ {after.percent:.0f}%, свободно {after.available / 2**30:.1f} ГБ.")
+    return " ".join(msgs)
+
+# --- Действия по находкам журнала событий ---
+
+_PROC_SUB = "54533251-82be-4824-96c1-47b60b740d00"
+_THROTTLE_MAX = "bc5038f7-23e0-4960-96da-33abaf5935ec"
+_THROTTLE_MIN = "893dee8e-2bef-41e0-89c6-b55d0929964c"
+_BOOST_MODE = "be337238-0d82-4146-a960-4f3749d470c7"
+
+def events_breakdown(days=7, top=12):
+    """Расшифровка «прочих ошибок» по источникам: [(provider/id, count)]."""
+    since = f"$since=(Get-Date).AddDays(-{int(days)}); "
+    q = _evt_query(since, "@{LogName='System';Level=1,2;StartTime=$since}", 1500, None, 0, "")
+    counts = {}
+    for e in as_list(q):
+        if not isinstance(e, dict):
+            continue
+        pair = (e.get("P") or "", int(e.get("I") or 0))
+        if pair in _EVT_NOISE:
+            continue
+        if (pair in _EVT_POWER or pair in _EVT_STORAGE or pair in _EVT_HANG
+                or pair in _EVT_THROTTLE or pair[0] in _EVT_GPU_PROVIDERS or pair[0] == _EVT_WHEA):
+            continue
+        key = f"{pair[0]}/{pair[1]}"
+        counts[key] = counts.get(key, 0) + 1
+    return sorted(counts.items(), key=lambda kv: -kv[1])[:top]
+
+def fix_stability(progress=None, cancel=None):
+    """По находкам журнала: дампы BSOD, снятие турбо-буста (меньше троттлинга),
+    тест ОЗУ при частых сбоях питания. Всё обратимо."""
+    msgs = []
+    _report(progress, 10, "дампы BSOD")
+    out = run_ps(
+        "$k='HKLM:\\SYSTEM\\CurrentControlSet\\Control\\CrashControl'; "
+        "$v=(Get-ItemProperty $k -Name CrashDumpEnabled -EA SilentlyContinue).CrashDumpEnabled; "
+        "if ($v -ne 7) { Set-ItemProperty $k -Name CrashDumpEnabled -Value 7 -Type DWord; "
+        "Set-ItemProperty $k -Name AlwaysKeepMemoryDump -Value 1 -Type DWord -EA SilentlyContinue; 'ON' } "
+        "else { 'ALREADY' }", timeout=60)
+    msgs.append("Дампы BSOD включены (автоматический дамп)." if "ON" in out
+                else "Дампы BSOD уже включены.")
+    _report(progress, 35, "лимиты процессора")
+    if DRY_RUN:
+        _dry("питание", "PROCTHROTTLEMAX=100, MIN=5, PERFBOOSTMODE=0")
+        msgs.append("[проба] турбо-буст будет отключён, лимиты ЦП 5–100%.")
+    else:
+        rc_all = 0
+        for setting, val in ((_THROTTLE_MAX, "100"), (_THROTTLE_MIN, "5"), (_BOOST_MODE, "0")):
+            _, rc = run_native(["powercfg", "/setacvalueindex", "SCHEME_CURRENT", _PROC_SUB, setting, val],
+                               timeout=30)
+            rc_all |= rc
+        run_native(["powercfg", "/setactive", "SCHEME_CURRENT"], timeout=30)
+        msgs.append("Турбо-буст отключён, лимиты ЦП 5–100% (меньше нагрев → меньше троттлинга)."
+                    if rc_all == 0 else "Часть настроек ЦП применить не удалось.")
+    _report(progress, 70, "анализ журнала")
+    br = events_breakdown()
+    for key, cnt in br[:8]:
+        logger.info("events other: %s x%s", key, cnt)
+    if br:
+        msgs.append("Прочие ошибки: " + ", ".join(f"{k}×{v}" for k, v in br[:4]) + " (полный список в логе).")
+    _report(progress, 100)
+    msgs.append("При частых Kernel-Power 41 проверьте ОЗУ (mdsched.exe) и блок питания; "
+                "троттлинг также лечится чисткой охлаждения.")
+    return " ".join(msgs)
+
+def plan_autofix(results):
+    """results: {key: (status, text)} -> [(key, title, fix)] для проблемных пунктов с исправлением."""
+    out = []
+    for key, title, _chk, fix in CHECKS:
+        if fix is None:
+            continue
+        st = (results.get(key) or ("unknown", ""))[0]
+        if st in ("warn", "error"):
+            out.append((key, title, fix))
+    return out
 # ---------- РЕЕСТР ПРОВЕРОК ----------
 
 CHECKS = [
@@ -2845,7 +3071,7 @@ CHECKS = [
     ("disklatency", "Латентность диска (фризы)",          check_disk_latency, None),
     ("trim",        "TRIM для SSD",                       check_trim,         fix_trim),
     ("filesystem",  "Файловая система / chkdsk",          check_filesystem,   fix_filesystem),
-    ("events",      "Журнал событий: маркеры подвисаний", check_event_log,    None),
+    ("events",      "Журнал событий: маркеры подвисаний", check_event_log,    fix_stability),
     ("devices",     "Устройства и драйверы",              check_devices,      None),
     ("drivers_update", "Драйверы: обновления Windows Update", check_drivers_update, fix_drivers_update),
     ("gpu",         "Планирование GPU (HAGS)",            check_gpu,          fix_gpu),
@@ -2955,7 +3181,112 @@ def run_gui():
                     if relaunch_as_admin():
                         self._save_and_close()
                         return
+        # ---------- вкладка «Память» ----------
+        def _build_memory_tab(self):
+            tab = ttk.Frame(self.nb, padding=12)
+            self.nb.add(tab, text="  🧠 Память  ")
+            self.mem_cache = []
+            self.mem_info = ttk.Label(tab, text="ОЗУ: —", style="Mut.TLabel")
+            self.mem_info.pack(anchor="w", pady=(0, 8))
+            row = ttk.Frame(tab); row.pack(fill="x", pady=(0, 8))
+            ttk.Button(row, text="Обновить", command=lambda: self._run_bg(self._refresh_memhogs)).pack(side="left")
+            b1 = ttk.Button(row, text="Освободить ОЗУ", style="Accent.TButton", command=self._do_trim)
+            b1.pack(side="left", padx=6)
+            b2 = ttk.Button(row, text="Закрыть выбранные", style="Danger.TButton", command=self._do_close)
+            b2.pack(side="left", padx=6)
+            ttk.Button(row, text="Выбрать все", command=lambda: self._sel_all(self.mv, True)).pack(side="left", padx=(16, 2))
+            ttk.Button(row, text="Снять все", command=lambda: self._sel_all(self.mv, False)).pack(side="left", padx=2)
+            self._busy_buttons.extend([b1, b2])
+            self.mv = self._mk_tree(tab, [("sel", "✓", 40), ("name", "Процесс", 300), ("pid", "PID", 80),
+                                          ("ram", "ОЗУ, МБ", 110), ("note", "Примечание", 240)],
+                                    [40, 300, 80, 110, 240])
+            ttk.Label(tab, text="«Освободить ОЗУ» сжимает рабочие наборы процессов — данные не теряются, "
+                                "страницы уходят в файл подкачки. Закрытие системных процессов заблокировано. "
+                                "Несохранённые данные в закрываемых программах будут потеряны.",
+                      style="Mut.TLabel", wraplength=980, justify="left").pack(anchor="w", pady=(8, 0))
+            self._run_bg(self._refresh_memhogs)
 
+        def _refresh_memhogs(self):
+            try:
+                items = memory_hogs(30)
+                for i, h in enumerate(items):
+                    h["_iid"] = "mem%d" % i
+                self.mem_cache = items
+                self._ui("memhogs", None)
+            except Exception as e:
+                self._log(f"Память: {e}")
+
+        def _rebuild_memhogs(self):
+            self.mv.delete(*self.mv.get_children())
+            for i, h in enumerate(self.mem_cache):
+                note = "системный — не закрывать" if h["critical"] else ("сама CHECK_WIN" if h["self"] else "можно закрыть")
+                self.mv.insert("", "end", iid=h["_iid"],
+                               tags=("off" if h["critical"] else ("odd" if i % 2 else "even"),),
+                               values=("☐", h["name"], h["pid"], f"{h['ram_mb']:.0f}", note))
+            if psutil is not None:
+                vm = psutil.virtual_memory()
+                self.mem_info.configure(
+                    text=f"ОЗУ: {vm.percent:.0f}% занято, свободно {vm.available / 2**30:.2f} ГБ "
+                         f"из {vm.total / 2**30:.1f} ГБ")
+
+        def _do_trim(self):
+            if not messagebox.askyesno("Освободить ОЗУ",
+                                       "Сжать рабочие наборы всех доступных процессов?\n"
+                                       "Данные не теряются, но возможны кратковременные подтормаживания."):
+                return
+            self.cancel_event.clear(); self._ui("busy", True)
+            self._run_bg(self._trim_worker)
+
+        def _trim_worker(self):
+            try:
+                n, freed = trim_working_sets(
+                    progress=lambda p, nt="": (self._ui("overall", p), self._ui("bar", nt)),
+                    cancel=self.cancel_event)
+                self._log(f"Освобождение ОЗУ: процессов {n}, свободно +{freed / 2**20:.0f} МБ")
+            finally:
+                self._ui("busy", False)
+                self._refresh_memhogs()
+
+        def _do_close(self):
+            ids = self._selected(self.mv)
+            sel = [h for h in self.mem_cache if h["_iid"] in ids and not h["critical"]]
+            if not sel:
+                messagebox.showinfo("Нечего закрывать", "Отметьте неcистемные процессы галочками.")
+                return
+            if not self._generic_confirm("Закрытие процессов",
+                                         [f"{h['name']} (PID {h['pid']}, {h['ram_mb']:.0f} МБ)" for h in sel],
+                                         "Несохранённые данные будут потеряны. Системные процессы пропущены.",
+                                         btn="Закрыть"):
+                return
+            self.cancel_event.clear(); self._ui("busy", True)
+            self._run_bg(self._close_worker, [h["pid"] for h in sel])
+
+        def _close_worker(self, pids):
+            try:
+                res = close_processes(pids, progress=lambda p, nt="": (self._ui("overall", p), self._ui("bar", nt)),
+                                      cancel=self.cancel_event)
+                for pid, name, note in res:
+                    self._log(f"Закрытие {name} (PID {pid}): {note}")
+            finally:
+                self._ui("busy", False)
+                self._refresh_memhogs()
+
+        # ---------- автоисправление всех найденных проблем ----------
+        def run_autofix(self):
+            plan = plan_autofix(self.last_results)
+            if not plan:
+                messagebox.showinfo("Нечего исправлять",
+                                    "Сначала нажмите «Проверить выбранные» — "
+                                    "автоисправление берёт пункты со статусом ВНИМАНИЕ/ОШИБКА.")
+                return
+            ok, make_rp = self._confirm_fixes(plan)
+            if not ok:
+                return
+            self.cancel_event.clear()
+            self._ui("busy", True)
+            self._ui("overall", 0)
+            threading.Thread(target=self._fix_worker, args=(plan, make_rp), daemon=True).start()
+            
         # ---------- стиль / темы ----------
         def _init_style(self):
             theme = self.settings.get("theme", "dark")
@@ -3094,6 +3425,8 @@ def run_gui():
                         self.status_var.set(it[1])
                     elif k == "busy":
                         self._set_busy(it[1])
+                    elif k == "memhogs":
+                        self._rebuild_memhogs()
             except queue.Empty:
                 pass
             if self.monitor:
@@ -3132,17 +3465,21 @@ def run_gui():
             self._build_uninstall_tab()
             self._build_services_tab()
             self._build_startup_tab()
+            self._build_memory_tab()
             self._build_cleanup_tab()
             self._build_trends_tab()
             self._build_monitor_tab()
             self._build_log_tab()
             self._busy_buttons.extend([self.btn_check, self.btn_fix, self.btn_apply, self.btn_revert,
-                                       self.btn_uninstall, self.btn_apps_refresh])
+                                       self.btn_uninstall, self.btn_apps_refresh,self.btn_autofix])
+            
 
             bar = ttk.Frame(self, style="Card.TFrame", padding=(12, 6))
             bar.pack(fill="x", side="bottom")
             self.status_var = tk.StringVar(value="Готово к работе.")
             ttk.Label(bar, textvariable=self.status_var, background=P["CARD"], foreground=P["MUT"]).pack(side="left")
+
+        
 
         def _build_diag_tab(self):
             P = self.P
@@ -3153,6 +3490,8 @@ def run_gui():
             self.btn_check = ttk.Button(row, text="Проверить выбранные", style="Accent.TButton", command=self.run_all_checks)
             self.btn_check.pack(side="left", padx=(0, 6))
             self.btn_fix = ttk.Button(row, text="Исправить выбранное", command=self.run_fixes)
+            self.btn_autofix = ttk.Button(row, text="🛠 Исправить всё найденное", command=self.run_autofix)
+            self.btn_autofix.pack(side="left", padx=6)
             self.btn_fix.pack(side="left", padx=6)
             self.btn_cancel = ttk.Button(row, text="Отмена", command=self.cancel_event.set, state="disabled")
             self.btn_cancel.pack(side="left", padx=6)
