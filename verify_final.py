@@ -45,7 +45,7 @@ need = {"_build_services_tab", "_build_startup_tab", "_build_cleanup_tab", "_bui
         "_confirm_uninstall", "_run_profile", "_rebuild_drivers", "_rebuild_cleanup",
         "_rebuild_services", "_rebuild_startup", "_rebuild_app_rows"}
 app = next((n for n in ast.walk(tree) if isinstance(n, ast.ClassDef) and n.name == "App"), None)
-have = {n.name for n in ast.walk(app)} if app else set()
+have = {n.name for n in ast.walk(app) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))} if app else set()
 miss = need - have
 if miss:
     print("В GUI НЕ ХВАТАЕТ:", ", ".join(sorted(miss))); ok = False
