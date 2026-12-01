@@ -45,7 +45,7 @@ try:
 except ImportError:
     psutil = None
 
-APP_VERSION = "1.6.0"
+APP_VERSION = "1.7.0"
 IS_WIN = os.name == "nt"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -1771,12 +1771,16 @@ def _reg_get(path, name):
     return out.strip().splitlines()[-1].strip() if out.strip() else ""
 
 def _reg_set(path, name, value, kind="DWord"):
+    if DRY_RUN:
+        return _dry("реестр", f"{path}\\{name} = {value}")
     val = ("'" + str(value) + "'") if kind == "String" else str(int(value))
     cmd = (f"if (-not (Test-Path '{path}')) {{ New-Item -Path '{path}' -Force | Out-Null }}; "
            f"New-ItemProperty -Path '{path}' -Name '{name}' -Value {val} -PropertyType {kind} -Force | Out-Null; 'OK'")
     return "OK" in run_ps(cmd, timeout=30)
 
 def _reg_del(path, name):
+    if DRY_RUN:
+        return _dry("реестр", f"{path}\\{name} (удаление)")
     return "OK" in run_ps(f"Remove-ItemProperty -Path '{path}' -Name '{name}' -EA SilentlyContinue; 'OK'", timeout=30)
 
 def _active_plan():
@@ -1794,6 +1798,14 @@ def _set_plan(guid):
         _, rc3 = run_native(["powercfg", "/setactive", m.group(1)], timeout=30)
         return rc3 == 0
     return False
+def _set_busy(self, busy):
+            state = "disabled" if busy else "normal"
+            for b in getattr(self, "_busy_buttons", []):
+                try:
+                    b.configure(state=state)
+                except Exception:
+                    pass
+            self.btn_cancel.configure(state="normal" if busy else "disabled")
 
 def _menudelay_on():
     v = _reg_get(_R_DESK, "MenuShowDelay")
@@ -2341,6 +2353,496 @@ def uninstall_apps(apps, progress=None, cancel=None, make_rp=False):
         logger.info("uninstall %s rc=%s", name, rc)
     _report(progress, 100)
     return results
+# =====================================================================
+# v1.7.0: dry-run, службы, автозагрузка+влияние, профили, тренды,
+#         очистка диска, хранилище драйверов
+# =====================================================================
+
+DRY_RUN = False
+
+def set_dry_run(on):
+    global DRY_RUN
+    DRY_RUN = bool(on)
+    logger.info("dry-run: %s", DRY_RUN)
+    return DRY_RUN
+
+def _dry(action, detail=""):
+    logger.info("[ПРОБНЫЙ ПРОГОН] %s: %s", action, detail)
+    return True
+
+def _q(s):
+    return str(s).replace("'", "''")
+
+# --- 1) Аудит сторонних служб ---
+_SERVICES_PS = (
+    "$out=@(); foreach ($s in @(Get-CimInstance Win32_Service -EA SilentlyContinue | Where-Object { $_.PathName })) { "
+    "$p=[string]$s.PathName; $exe=$null; "
+    "if ($p -match '^\\s*\"([^\"]+)\"') { $exe=$Matches[1] } elseif ($p -match '^\\s*(.+?\\.exe)') { $exe=$Matches[1] }; "
+    "$co=''; if ($exe -and (Test-Path $exe)) { $co=[string](Get-Item $exe -EA SilentlyContinue).VersionInfo.CompanyName }; "
+    "$out += [pscustomobject]@{Name=$s.Name; Display=[string]$s.DisplayName; State=[string]$s.State; "
+    "Start=[string]$s.StartMode; Exe=[string]$exe; Company=$co; PID=[int]$s.ProcessId} }; "
+    "ConvertTo-Json -InputObject $out -Compress -Depth 3")
+
+def list_services(progress=None):
+    _report(progress, 15, "службы")
+    data = ps_json(_SERVICES_PS, timeout=300)
+    sr = os.environ.get("SystemRoot", r"C:\Windows").lower()
+    items = []
+    for s in as_list(data):
+        if not isinstance(s, dict):
+            continue
+        comp, exe = str(s.get("Company") or ""), str(s.get("Exe") or "")
+        if "microsoft" in comp.lower():
+            continue
+        if not comp and exe.lower().startswith(sr):
+            continue
+        it = dict(s)
+        it.update(name=str(s.get("Name") or ""), display=str(s.get("Display") or ""),
+                  state=str(s.get("State") or ""), start=str(s.get("Start") or ""),
+                  company=comp, exe=exe, pid=int(s.get("PID") or 0), cpu=None, ram_mb=None)
+        items.append(it)
+    _report(progress, 60, "ЦП/ОЗУ служб")
+    if psutil is not None:
+        procs = {}
+        for it in items:
+            if it["pid"] > 0:
+                try:
+                    p = psutil.Process(it["pid"]); p.cpu_percent(None); procs[it["pid"]] = p
+                except Exception:
+                    pass
+        time.sleep(1.0)
+        n = psutil.cpu_count() or 1
+        for it in items:
+            p = procs.get(it["pid"])
+            if p is None:
+                continue
+            try:
+                it["cpu"] = round(p.cpu_percent(None) / n, 1)
+                it["ram_mb"] = round(p.memory_info().rss / 2**20, 1)
+            except Exception:
+                pass
+    items.sort(key=lambda x: (-(x["cpu"] or 0), -(x["ram_mb"] or 0), x["name"].lower()))
+    _report(progress, 100)
+    return items
+
+def _services_backup(entries):
+    path = os.path.join(LOG_DIR, "services-backup-" + datetime.now().strftime("%Y%m%d-%H%M%S") + ".json")
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(entries, f, ensure_ascii=False, indent=1)
+        return path
+    except OSError:
+        return None
+
+def set_service_start(name, mode, progress=None):
+    cur = ps_json("Get-Service -Name '" + _q(name) + "' -EA SilentlyContinue | Select-Object "
+                  "@{n='Start';e={$_.StartType.ToString()}},@{n='State';e={$_.Status.ToString()}} "
+                  "| ConvertTo-Json -Compress")
+    if isinstance(cur, dict):
+        _services_backup([{"name": name, "start": cur.get("Start"), "state": cur.get("State")}])
+    if DRY_RUN:
+        return _dry("служба", f"{name} → {mode}")
+    cmd = "Set-Service -Name '" + _q(name) + "' -StartupType " + mode + " -EA Stop"
+    if mode == "Disabled":
+        cmd = "Stop-Service -Name '" + _q(name) + "' -Force -EA SilentlyContinue; " + cmd
+    out = run_ps("try { " + cmd + "; 'OK' } catch { 'ERR' }", timeout=120)
+    logger.info("service %s -> %s : %s", name, mode, out.strip()[:80])
+    return "OK" in out
+
+def restore_services_backup(path, progress=None):
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return 0
+    ok = 0
+    for e in as_list(data):
+        if isinstance(e, dict) and e.get("name") and e.get("start"):
+            if set_service_start(e["name"], e["start"]):
+                ok += 1
+    return ok
+
+# --- 2) Автозагрузка + влияние ---
+_STARTUP_PS = (
+    "$run=@(); foreach ($k in 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run',"
+    "'HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run',"
+    "'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run') { "
+    "$p=Get-ItemProperty $k -EA SilentlyContinue; if ($p) { $p.PSObject.Properties | "
+    "Where-Object { $_.Name -notmatch '^PS' } | ForEach-Object { "
+    "$run += [pscustomobject]@{Key=$k;Name=$_.Name;Cmd=[string]$_.Value;Kind='Run'} } } }; "
+    "$fold=@(); foreach ($f in \"$env:APPDATA\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\","
+    "\"$env:ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\") { "
+    "if (Test-Path $f) { Get-ChildItem $f -File -EA SilentlyContinue | Where-Object { $_.Name -ne 'desktop.ini' } | "
+    "ForEach-Object { $fold += [pscustomobject]@{Key=$f;Name=$_.Name;Cmd=$_.FullName;Kind='Folder'} } } }; "
+    "$ap=@(); foreach ($k in 'HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run',"
+    "'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run',"
+    "'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run32',"
+    "'HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\StartupFolder',"
+    "'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\StartupFolder') { "
+    "$p=Get-ItemProperty $k -EA SilentlyContinue; if ($p) { $p.PSObject.Properties | "
+    "Where-Object { $_.Name -notmatch '^PS' } | ForEach-Object { "
+    "$ap += [pscustomobject]@{Key=$k;Name=$_.Name;Bytes=@($_.Value)} } } }; "
+    "[pscustomobject]@{Run=$run;Folder=$fold;Approved=$ap} | ConvertTo-Json -Compress -Depth 4")
+
+_IMPACT_PS = (
+    "$ev=@(Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-Diagnostics-Performance/Operational';"
+    "Id=101,102,103} -MaxEvents 300 -EA SilentlyContinue); "
+    "$out=foreach ($e in $ev) { [xml]$x=$e.ToXml(); "
+    "$d=@($x.Event.EventData.Data | ForEach-Object { [pscustomobject]@{N=[string]$_.Name; V=[string]$_.'#text'} }); "
+    "[pscustomobject]@{Id=[int]$e.Id; D=$d} }; ConvertTo-Json -InputObject $out -Compress -Depth 4")
+
+_AP_BASE = r"\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved"
+
+def _approved_key(key, kind):
+    if kind == "Folder":
+        hive = "HKLM:" if "programdata" in str(key).lower() else "HKCU:"
+        return hive + _AP_BASE + r"\StartupFolder"
+    if key.upper().startswith("HKCU:"):
+        return "HKCU:" + _AP_BASE + r"\Run"
+    if "wow6432node" in key.lower():
+        return "HKLM:" + _AP_BASE + r"\Run32"
+    return "HKLM:" + _AP_BASE + r"\Run"
+
+def _impact_level(total, deg):
+    if deg >= 1000 or total >= 3000:
+        return "Высокое"
+    if deg >= 300 or total >= 1000:
+        return "Среднее"
+    return "Низкое"
+
+def startup_impact(progress=None):
+    """Агрегирует события 101/102/103 → {basename: {total, deg, level, count}}."""
+    data = ps_json(_IMPACT_PS, timeout=180)
+    agg = {}
+    for e in as_list(data):
+        if not isinstance(e, dict):
+            continue
+        d = {}
+        for pair in as_list(e.get("D")):
+            if isinstance(pair, dict):
+                d[str(pair.get("N") or "").replace(" ", "").lower()] = str(pair.get("V") or "")
+        name = (d.get("name") or d.get("friendlyname") or "").strip()
+        if not name:
+            continue
+        base = os.path.basename(name.replace("/", "\\")).lower()
+        try:
+            total = int(float(d.get("totaltime") or 0))
+            deg = int(float(d.get("degradationtime") or 0))
+        except ValueError:
+            continue
+        a = agg.setdefault(base, {"total": 0, "deg": 0, "count": 0})
+        a["total"] += total; a["deg"] += deg; a["count"] += 1
+    for base, a in agg.items():
+        a["total"] = a["total"] // max(1, a["count"])
+        a["deg"] = a["deg"] // max(1, a["count"])
+        a["level"] = _impact_level(a["total"], a["deg"])
+    return agg
+
+def list_startup(progress=None):
+    _report(progress, 20, "записи автозагрузки")
+    data = ps_json(_STARTUP_PS, timeout=180)
+    _report(progress, 60, "влияние на загрузку")
+    impact = startup_impact()
+    approved = {}
+    for a in as_list((data or {}).get("Approved") if isinstance(data, dict) else None):
+        if isinstance(a, dict):
+            approved[(str(a.get("Key") or ""), str(a.get("Name") or ""))] = as_list(a.get("Bytes"))
+    items = []
+    src = (as_list((data or {}).get("Run")) + as_list((data or {}).get("Folder"))) if isinstance(data, dict) else []
+    for r in src:
+        if not isinstance(r, dict):
+            continue
+        key, name, kind = str(r.get("Key") or ""), str(r.get("Name") or ""), str(r.get("Kind") or "Run")
+        cmd = str(r.get("Cmd") or "")
+        apk = _approved_key(key, kind)
+        b = approved.get((apk, name))
+        enabled = True if not b else (int(b[0]) in (2, 6))
+        path = _run_cmd_path(cmd) if kind == "Run" else cmd
+        base = os.path.basename(str(path or cmd).replace("/", "\\")).lower()
+        imp = impact.get(base) or {}
+        items.append({"key": key, "name": name, "cmd": cmd, "kind": kind, "ap_key": apk,
+                      "enabled": enabled, "impact": imp.get("level", "—"),
+                      "imp_ms": imp.get("total", 0), "deg_ms": imp.get("deg", 0)})
+    order = {"Высокое": 0, "Среднее": 1, "Низкое": 2, "—": 3}
+    items.sort(key=lambda x: (order.get(x["impact"], 3), -x["imp_ms"], x["name"].lower()))
+    _report(progress, 100)
+    return items
+
+def set_startup_enabled(entry, enabled, progress=None):
+    key, name = entry.get("ap_key"), entry.get("name")
+    if not key or not name:
+        return False
+    if DRY_RUN:
+        return _dry("автозагрузка", f"{name} → {'вкл' if enabled else 'выкл'}")
+    b = "2" if enabled else "3"
+    cmd = ("if (-not (Test-Path '" + _q(key) + "')) { New-Item -Path '" + _q(key) + "' -Force | Out-Null }; "
+           "Set-ItemProperty -Path '" + _q(key) + "' -Name '" + _q(name) + "' "
+           "-Value ([byte[]](" + b + ",0,0,0,0,0,0,0,0,0,0,0)) -Type Binary; 'OK'")
+    ok = "OK" in run_ps(cmd, timeout=60)
+    logger.info("startup %s enabled=%s -> %s", name, enabled, ok)
+    return ok
+
+# --- 3) Профили твиков ---
+PROFILES = {
+    "games":  {"title": "🎮 Игры", "on": ["gamedvr", "visualfx", "transparency", "animations", "menudelay",
+                                          "backgroundapps", "widgets", "deliveryopt", "powerplan"], "off": []},
+    "office": {"title": "💼 Офис", "on": ["menudelay", "backgroundapps", "deliveryopt", "widgets"],
+               "off": ["visualfx", "transparency", "animations", "powerplan", "gamedvr"]},
+    "laptop": {"title": "🔋 Ноутбук", "on": ["backgroundapps", "widgets", "deliveryopt", "gamedvr"],
+               "off": ["powerplan", "visualfx", "transparency", "animations", "menudelay"]},
+}
+
+def apply_profile(key, progress=None, cancel=None):
+    prof = PROFILES.get(key)
+    if not prof:
+        return []
+    st = load_settings()
+    prev = st.get("profile_prev")
+    known = {t["key"] for t in TWEAKS}
+    if isinstance(prev, dict):
+        _report(progress, 3, "откат предыдущего профиля")
+        for k, on in prev.items():
+            if k in known:
+                apply_tweaks([k], revert=not bool(on))
+    st["profile_prev"] = dict(tweaks_status())
+    st["profile_active"] = key
+    save_settings(st)
+    res = []
+    if prof["on"]:
+        res += apply_tweaks(prof["on"], revert=False,
+                            progress=lambda p, n="": _report(progress, 10 + p * 0.5, n), cancel=cancel)
+    if prof["off"]:
+        res += apply_tweaks(prof["off"], revert=True,
+                            progress=lambda p, n="": _report(progress, 60 + p * 0.4, n), cancel=cancel)
+    _report(progress, 100)
+    return res
+
+def rollback_profile(progress=None, cancel=None):
+    st = load_settings()
+    prev = st.get("profile_prev")
+    if not isinstance(prev, dict):
+        return []
+    res = []
+    for k, on in prev.items():
+        res += apply_tweaks([k], revert=not bool(on))
+    st["profile_prev"] = None
+    st["profile_active"] = None
+    save_settings(st)
+    _report(progress, 100)
+    return res
+
+# --- 4) Тренды ---
+HISTORY_PATH = os.path.join(LOG_DIR, "history.json")
+
+def load_history():
+    try:
+        with open(HISTORY_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        return [x for x in data if isinstance(x, dict)] if isinstance(data, list) else []
+    except (OSError, ValueError):
+        return []
+
+def record_history(rec, limit=200):
+    hist = load_history()
+    hist.append(rec)
+    hist = hist[-limit:]
+    try:
+        with open(HISTORY_PATH, "w", encoding="utf-8") as f:
+            json.dump(hist, f, ensure_ascii=False, indent=1)
+    except OSError:
+        pass
+    return hist
+
+def spark_chars(values):
+    vals = [v for v in values if isinstance(v, (int, float))]
+    if not vals:
+        return ""
+    bars = "▁▂▃▄▅▆▇█"
+    mn, mx = min(vals), max(vals)
+    rng = (mx - mn) or 1
+    return "".join(bars[min(7, int((v - mn) / rng * 7))] for v in vals)
+
+# --- 5) Глубокая очистка диска ---
+def _dir_size(path):
+    total = 0
+    if not path or not os.path.isdir(path):
+        return 0
+    for root, _d, files in _walk_safe(path):
+        for f in files:
+            try:
+                total += os.path.getsize(os.path.join(root, f))
+            except OSError:
+                pass
+    return total
+
+def _purge_paths(paths, ff=False, older_days=0):
+    cutoff = time.time() - older_days * 86400
+    removed = freed = 0
+    for base in paths:
+        if not base or not os.path.isdir(base) or is_reparse(base):
+            continue
+        roots = []
+        if ff:
+            try:
+                roots = [os.path.join(base, d, "cache2") for d in os.listdir(base)]
+            except OSError:
+                roots = []
+        else:
+            roots = [base]
+        for root_dir in roots:
+            if not os.path.isdir(root_dir) or is_reparse(root_dir):
+                continue
+            for root, _d, files in _walk_safe(root_dir):
+                for f in files:
+                    p = os.path.join(root, f)
+                    try:
+                        if is_reparse(p):
+                            continue
+                        st = os.stat(p)
+                        if st.st_mtime <= cutoff:
+                            size = st.st_size
+                            os.remove(p)
+                            removed += 1
+                            freed += size
+                    except OSError:
+                        pass
+    return removed, freed
+
+def cleanup_targets(progress=None):
+    sr = os.environ.get("SystemRoot", r"C:\Windows")
+    la = os.environ.get("LOCALAPPDATA", "")
+    drive = os.environ.get("SystemDrive", "C:") + "\\"
+    targets = [
+        {"key": "wu", "title": "Кэш обновлений Windows", "method": "wu",
+         "paths": [os.path.join(sr, "SoftwareDistribution", "Download")]},
+        {"key": "do", "title": "Кэш оптимизации доставки", "method": "do",
+         "paths": [os.path.join(sr, "ServiceProfiles", "NetworkService", "AppData", "Local",
+                                "Microsoft", "Windows", "DeliveryOptimization", "Cache")]},
+        {"key": "temp", "title": "Временные файлы", "method": "files", "paths": temp_dir_candidates()},
+        {"key": "recycle", "title": "Корзина", "method": "recycle", "paths": []},
+        {"key": "chrome", "title": "Кэш Chrome", "method": "files",
+         "paths": [os.path.join(la, "Google", "Chrome", "User Data", "Default", "Cache")]},
+        {"key": "edge", "title": "Кэш Edge", "method": "files",
+         "paths": [os.path.join(la, "Microsoft", "Edge", "User Data", "Default", "Cache")]},
+        {"key": "firefox", "title": "Кэш Firefox", "method": "ff",
+         "paths": [os.path.join(la, "Mozilla", "Firefox", "Profiles")]},
+        {"key": "winsxs", "title": "Хранилище компонентов (WinSxS)", "method": "dism", "paths": []},
+        {"key": "oldwin", "title": "Windows.old — удалит откат системы!", "method": "files",
+         "paths": [os.path.join(drive, "Windows.old")], "warn": True},
+    ]
+    rb = ps_json("$s=(Get-ChildItem '" + drive + "$Recycle.Bin' -Recurse -Force -EA SilentlyContinue | "
+                 "Measure-Object Length -Sum).Sum; if (-not $s) { $s=0 }; "
+                 "[pscustomobject]@{Bytes=[double]$s} | ConvertTo-Json -Compress")
+    rb_bytes = (rb or {}).get("Bytes") or 0 if isinstance(rb, dict) else 0
+    for i, t in enumerate(targets):
+        _report(progress, 10 + 80 * i / len(targets), t["title"])
+        if t["key"] == "recycle":
+            size = rb_bytes
+        elif t["key"] == "winsxs":
+            size = 0
+        else:
+            size = sum(_dir_size(p) for p in t["paths"])
+        t["size_mb"] = round(size / 2**20, 1)
+    _report(progress, 100)
+    return targets
+
+def run_cleanup(keys, progress=None, cancel=None):
+    targets = {t["key"]: t for t in cleanup_targets()}
+    sel = [targets[k] for k in keys if k in targets]
+    res = []
+    n = max(1, len(sel))
+    for i, t in enumerate(sel):
+        if cancel is not None and cancel.is_set():
+            break
+        _report(progress, 100 * i / n, t["title"])
+        before = t.get("size_mb") or 0
+        if DRY_RUN:
+            _dry("очистка", t["title"])
+            res.append((t["title"], 0.0, f"[проба] будет очищено ~{before:.0f} МБ"))
+            continue
+        freed, note = None, ""
+        m = t["method"]
+        if m == "wu":
+            run_ps("Stop-Service wuauserv,bits -Force -EA SilentlyContinue", timeout=180)
+            r, f = _purge_paths(t["paths"])
+            run_ps("Start-Service wuauserv,bits -EA SilentlyContinue", timeout=180)
+            freed, note = f / 2**20, f"удалено файлов: {r}"
+        elif m == "do":
+            run_ps("Delete-DeliveryOptimizationCache -Force -EA SilentlyContinue", timeout=300)
+            r, f = _purge_paths(t["paths"])
+            freed, note = f / 2**20, f"удалено файлов: {r}"
+        elif m == "recycle":
+            run_ps("Clear-RecycleBin -Force -EA SilentlyContinue", timeout=600)
+            freed, note = before, "корзина очищена"
+        elif m == "dism":
+            rc, _txt = run_stream(["dism", "/Online", "/Cleanup-Image", "/StartComponentCleanup", "/English"],
+                                  timeout=3600, cancel=cancel,
+                                  progress=lambda p, nt="": _report(progress, 100 * i / n + p / n, "WinSxS"))
+            note = "DISM завершён" if rc == 0 else f"DISM код {rc}"
+        else:
+            r, f = _purge_paths(t["paths"], ff=(m == "ff"))
+            freed, note = f / 2**20, f"удалено файлов: {r}"
+        res.append((t["title"], freed, note))
+        logger.info("cleanup %s freed=%s %s", t["key"], freed, note)
+    _report(progress, 100)
+    return res
+
+# --- 6) Хранилище драйверов ---
+_DRIVERS_PS = (
+    "@(Get-WindowsDriver -Online -EA SilentlyContinue | Select-Object Driver,OriginalFileName,ProviderName,"
+    "ClassName,@{n='Date';e={if($_.Date){$_.Date.ToString('yyyy-MM-dd')}}},Version,BootCritical) "
+    "| ConvertTo-Json -Compress -Depth 3")
+
+def _ver_tuple(v):
+    return tuple(int(x) for x in re.findall(r"\d+", str(v or ""))[:4]) or (0,)
+
+def list_driver_packages(progress=None):
+    _report(progress, 30, "пакеты драйверов")
+    data = ps_json(_DRIVERS_PS, timeout=300)
+    items = [d for d in as_list(data) if isinstance(d, dict) and d.get("Driver")]
+    groups = {}
+    for d in items:
+        base = os.path.basename(str(d.get("OriginalFileName") or "").replace("/", "\\")).lower()
+        k = (str(d.get("ProviderName") or "").lower(), str(d.get("ClassName") or "").lower(), base)
+        groups.setdefault(k, []).append(d)
+    for _k, group in groups.items():
+        group.sort(key=lambda d: (str(d.get("Date") or ""), _ver_tuple(d.get("Version"))), reverse=True)
+        for i, d in enumerate(group):
+            d["old"] = bool(i > 0 and len(group) > 1 and not d.get("BootCritical"))
+            d["name"] = str(d.get("Driver"))
+            d["provider"] = str(d.get("ProviderName") or "")
+            d["cls"] = str(d.get("ClassName") or "")
+            d["date"] = str(d.get("Date") or "")
+            d["version"] = str(d.get("Version") or "")
+            d["critical"] = bool(d.get("BootCritical"))
+    items.sort(key=lambda d: (not d.get("old"), d["provider"].lower(), d["name"]))
+    _report(progress, 100)
+    return items
+
+def remove_driver_packages(names, progress=None, cancel=None):
+    backup = os.path.join(LOG_DIR, "driver-backup-" + datetime.now().strftime("%Y%m%d-%H%M%S"))
+    res = []
+    n = max(1, len(names))
+    for i, name in enumerate(names):
+        if cancel is not None and cancel.is_set():
+            break
+        _report(progress, 100 * i / n, f"драйвер {name}")
+        if DRY_RUN:
+            _dry("драйвер", f"удаление {name}")
+            res.append((name, True, "[проба] будет удалён"))
+            continue
+        try:
+            os.makedirs(backup, exist_ok=True)
+            run_native(["pnputil", "/export-driver", name, backup], timeout=300)
+        except OSError:
+            pass
+        out, rc = run_native(["pnputil", "/delete-driver", name], timeout=300)
+        ok = rc in (0, 3010)
+        note = "удалён" if rc == 0 else ("удалён, нужна перезагрузка" if rc == 3010 else "используется/отказано")
+        res.append((name, ok, note))
+        logger.info("driver %s rc=%s %s", name, rc, out.strip()[:120])
+    _report(progress, 100)
+    return res
 
 # ---------- РЕЕСТР ПРОВЕРОК ----------
 
@@ -2461,6 +2963,7 @@ def run_gui():
             self.monitor = None
             self.last_results = {}
             self.tweak_state = {}
+            self._busy_buttons = []
             self._init_style()
             self._build_ui()
             self._apply_saved_selections()
@@ -2593,6 +3096,16 @@ def run_gui():
                                   self.btn_uninstall, self.btn_apps_refresh):
                             b.configure(state=state)
                         self.btn_cancel.configure(state="normal" if it[1] else "disabled")
+                                        elif k == "services":
+                        self._rebuild_services()
+                    elif k == "startup":
+                        self._rebuild_startup()
+                    elif k == "cleanup":
+                        self._rebuild_cleanup()
+                    elif k == "drivers":
+                        self._rebuild_drivers()
+                    elif k == "history":
+                        self._draw_trends()
             except queue.Empty:
                 pass
             if self.monitor:
@@ -2618,12 +3131,21 @@ def run_gui():
             ttk.Label(head, text="● Администратор" if adm else "● Без прав администратора",
                       foreground=P["OK"] if adm else P["WARN"], background=P["BG"]).pack(side="right", padx=(0, 12))
             ttk.Button(head, text="🌓 Тема", command=self._toggle_theme).pack(side="right")
+            self.dry_var = tk.BooleanVar(value=False)
+            tk.Checkbutton(head, text="🧪 Пробный прогон", variable=self.dry_var, command=self._toggle_dry,
+                           bg=P["BG"], fg=P["WARN"], selectcolor=P["CARD2"],
+                           activebackground=P["BG"], activeforeground=P["FG"],
+                           font=("Segoe UI", 10)).pack(side="right", padx=(0, 10))
 
             self.nb = ttk.Notebook(self)
             self.nb.pack(fill="both", expand=True, padx=12, pady=(0, 8))
             self._build_diag_tab()
             self._build_tweaks_tab()
             self._build_uninstall_tab()
+            self._build_services_tab()
+            self._build_startup_tab()
+            self._build_cleanup_tab()
+            self._build_trends_tab()
             self._build_monitor_tab()
             self._build_log_tab()
 
@@ -3022,6 +3544,7 @@ def run_gui():
             threading.Thread(target=self._checks_worker, args=(selected,), daemon=True).start()
 
         def _checks_worker(self, selected):
+            self._record_run(problems)
             problems = 0
             n = len(selected)
             try:
